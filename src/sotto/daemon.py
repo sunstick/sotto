@@ -1,0 +1,489 @@
+"""sottod — Local orchestrator daemon for Sotto over Unix Domain Socket."""
+from __future__ import annotations
+
+import argparse
+import asyncio
+import io
+import json
+import logging
+import os
+import signal
+import subprocess
+import sys
+import tempfile
+import time
+import wave
+from pathlib import Path
+from typing import Any
+
+import aiohttp
+from aiohttp import web
+
+from sotto.asr_supervisor import ASRSupervisor, get_process_memory
+from sotto.config import PID_PATH, SOCKET_PATH, SOTTO_HOME, SottoConfig
+from sotto.llm_worker import LLMSupervisor
+from sotto.prompts import build_asr_hotword_prompt, deterministic_cleanup
+from sotto.store import SottoStore
+
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s [sottod] %(levelname)s %(message)s",
+    handlers=[logging.StreamHandler(sys.stderr)],
+)
+log = logging.getLogger("sottod")
+
+
+def pcm16_to_wav_bytes(pcm_bytes: bytes, sample_rate: int = 16000, channels: int = 1) -> bytes:
+    buf = io.BytesIO()
+    with wave.open(buf, "wb") as wf:
+        wf.setnchannels(channels)
+        wf.setsampwidth(2)
+        wf.setframerate(sample_rate)
+        wf.writeframes(pcm_bytes)
+    return buf.getvalue()
+
+
+def ensure_wav16k_bytes(file_path: Path) -> tuple[bytes, float]:
+    """Read any audio file and convert to 16kHz mono PCM16 WAV bytes + duration."""
+    if file_path.suffix.lower() == ".wav":
+        try:
+            with wave.open(str(file_path), "rb") as wf:
+                if wf.getnchannels() == 1 and wf.getframerate() == 16000 and wf.getsampwidth() == 2:
+                    dur = wf.getnframes() / float(wf.getframerate())
+                    return file_path.read_bytes(), round(dur, 2)
+        except Exception:
+            pass
+
+    with tempfile.NamedTemporaryFile(suffix=".wav", delete=True) as tmp:
+        subprocess.run(
+            [
+                "ffmpeg", "-y", "-loglevel", "error",
+                "-i", str(file_path),
+                "-ar", "16000", "-ac", "1", "-c:a", "pcm_s16le",
+                tmp.name,
+            ],
+            check=True,
+        )
+        wav_bytes = Path(tmp.name).read_bytes()
+        with wave.open(tmp.name, "rb") as wf:
+            dur = wf.getnframes() / float(wf.getframerate())
+        return wav_bytes, round(dur, 2)
+
+
+class SottoDaemon:
+    def __init__(self, cfg: SottoConfig) -> None:
+        self.cfg = cfg
+        self.started_at = time.time()
+        self.store = SottoStore()
+        self.store.seed_defaults(cfg.default_hotwords)
+
+        self.asr = ASRSupervisor(
+            binary_path=cfg.asr_binary,
+            model_repo=cfg.asr_model_repo,
+            cache_limit_mb=cfg.asr_cache_limit_mb,
+            decode_interval_ms=cfg.asr_decode_interval_ms,
+            first_decode_ms=cfg.asr_first_decode_ms,
+            max_segment_seconds=cfg.asr_max_segment_seconds,
+        )
+        self.llm = LLMSupervisor(
+            python_executable=sys.executable,
+            model_repo=cfg.llm_model_repo,
+            disable_thinking=cfg.llm_disable_thinking,
+            max_tokens=cfg.llm_max_tokens,
+            cache_limit_mb=cfg.llm_cache_limit_mb,
+        )
+        self.stop_event = asyncio.Event()
+
+    def glossary_terms(self) -> list[str]:
+        return [row["term"] for row in self.store.list_terms()]
+
+    async def idle_watchdog(self) -> None:
+        while not self.stop_event.is_set():
+            await asyncio.sleep(15.0)
+            now = time.time()
+            if (
+                self.cfg.llm_idle_unload_s > 0
+                and self.llm.is_running
+                and self.llm.last_used_at > 0
+                and (now - self.llm.last_used_at) > self.cfg.llm_idle_unload_s
+            ):
+                log.info("Unloading idle Stage-2 LLM worker after %ds", self.cfg.llm_idle_unload_s)
+                await self.llm.stop()
+
+            if (
+                self.cfg.asr_idle_unload_s > 0
+                and self.asr.is_running
+                and self.asr.last_used_at > 0
+                and (now - self.asr.last_used_at) > self.cfg.asr_idle_unload_s
+            ):
+                log.info("Unloading idle Stage-1 ASR server after %ds", self.cfg.asr_idle_unload_s)
+                await self.asr.stop()
+
+    async def _run_stage2(self, raw_text: str, mode: str, terms: list[str]) -> tuple[str, dict[str, Any]]:
+        if not raw_text.strip() or mode == "raw":
+            return deterministic_cleanup(raw_text), {"llm_ms": 0.0, "llm_ttft_ms": 0.0, "prefix_cache_hit": False}
+
+        res = await self.llm.cleanup(raw_text, terms)
+        return res["clean_text"], {
+            "llm_ms": res["total_ms"],
+            "llm_ttft_ms": res["ttft_ms"],
+            "llm_tps": res["tps"],
+            "cached_prefix_tokens": res["cached_prefix_tokens"],
+            "prefix_cache_hit": res["prefix_cache_hit"],
+        }
+
+    # --- HTTP / WS Handlers ---
+
+    async def handle_health(self, _req: web.Request) -> web.Response:
+        return web.json_response({"ok": True, "pid": os.getpid()})
+
+    async def handle_status(self, _req: web.Request) -> web.Response:
+        asr_st, llm_st, daemon_mem = await asyncio.gather(
+            asyncio.to_thread(self.asr.status),
+            asyncio.to_thread(self.llm.status),
+            asyncio.to_thread(get_process_memory, os.getpid()),
+        )
+        total_fp = sum(
+            m["footprint_mb"] or 0.0
+            for m in (daemon_mem, asr_st["memory"], llm_st["memory"])
+        )
+        return web.json_response(
+            {
+                "daemon": {
+                    "pid": os.getpid(),
+                    "uptime_s": round(time.time() - self.started_at, 1),
+                    "socket": str(SOCKET_PATH),
+                    "memory": daemon_mem,
+                },
+                "asr": asr_st,
+                "llm": llm_st,
+                "combined_footprint_mb": round(total_fp, 1),
+                "dictionary_terms": len(self.glossary_terms()),
+                "config": {
+                    "default_mode": self.cfg.default_mode,
+                    "llm_idle_unload_s": self.cfg.llm_idle_unload_s,
+                    "asr_idle_unload_s": self.cfg.asr_idle_unload_s,
+                },
+            }
+        )
+
+    async def handle_warmup(self, req: web.Request) -> web.Response:
+        body = await req.json() if req.can_read_body else {}
+        warm_asr = bool(body.get("asr", True))
+        warm_llm = bool(body.get("llm", True))
+        terms = self.glossary_terms()
+
+        t0 = time.perf_counter()
+        out: dict[str, Any] = {}
+        tasks = []
+        if warm_asr:
+            tasks.append(("asr", self.asr.ensure_started()))
+        if warm_llm:
+            tasks.append(("llm", self.llm.ensure_started(warm_terms=terms)))
+
+        results = await asyncio.gather(*(t for _, t in tasks))
+        for (name, _), ep in zip(tasks, results):
+            out[name] = {"port": ep.port, "pid": ep.pid, "startup_s": ep.startup_s}
+        out["total_s"] = round(time.perf_counter() - t0, 2)
+        return web.json_response(out)
+
+    async def handle_unload(self, req: web.Request) -> web.Response:
+        body = await req.json() if req.can_read_body else {}
+        target = str(body.get("target", "all"))
+        unloaded = []
+        if target in ("llm", "all") and self.llm.is_running:
+            await self.llm.stop()
+            unloaded.append("llm")
+        if target in ("asr", "all") and self.asr.is_running:
+            await self.asr.stop()
+            unloaded.append("asr")
+        return web.json_response({"unloaded": unloaded})
+
+    async def handle_shutdown(self, _req: web.Request) -> web.Response:
+        self.stop_event.set()
+        return web.json_response({"status": "shutting_down"})
+
+    async def handle_dictate_file(self, req: web.Request) -> web.Response:
+        body = await req.json()
+        file_path = Path(body["path"]).expanduser().resolve()
+        mode = str(body.get("mode", self.cfg.default_mode))
+        language = body.get("language")
+        if not file_path.exists():
+            return web.json_response({"error": f"File not found: {file_path}"}, status=404)
+
+        t_total = time.perf_counter()
+        wav_bytes, duration_s = await asyncio.to_thread(ensure_wav16k_bytes, file_path)
+        terms = self.glossary_terms()
+        hotword_prompt = build_asr_hotword_prompt(terms)
+
+        raw_text, asr_ms = await self.asr.transcribe_wav_bytes(
+            wav_bytes,
+            prompt=hotword_prompt,
+            language=language,
+        )
+        clean_text, llm_info = await self._run_stage2(raw_text, mode, terms)
+        e2e_ms = round((time.perf_counter() - t_total) * 1000.0, 1)
+        timings = {"asr_ms": asr_ms, **llm_info, "e2e_ms": e2e_ms}
+
+        hist_id = self.store.record_history(
+            source=f"file:{file_path.name}",
+            mode=mode,
+            duration_s=duration_s,
+            raw_text=raw_text,
+            clean_text=clean_text,
+            timings_ms=timings,
+            asr_model=self.cfg.asr_model_repo,
+            llm_model=self.cfg.llm_model_repo if mode != "raw" else None,
+        )
+        return web.json_response(
+            {
+                "id": hist_id,
+                "mode": mode,
+                "duration_s": duration_s,
+                "raw_text": raw_text,
+                "clean_text": clean_text,
+                "timings_ms": timings,
+            }
+        )
+
+    async def handle_dictate_stream(self, req: web.Request) -> web.WebSocketResponse:
+        """Live streaming dictation over Unix Socket WS -> sglang_omni_mlx /v1/realtime.
+
+        Client protocol:
+        1. Optional JSON config: {"type": "start", "mode": "clean", "language": null}
+        2. Binary frames: raw 16kHz mono PCM16 audio chunks
+        3. Server pushes: {"type": "ready", "session_id": "..."} and {"type": "preview", "text": "..."}
+        4. Client sends: {"type": "commit", "mode": "clean"} (or "cancel")
+        5. Server runs Final Reuse ASR + Stage-2 KV-cached LLM cleanup and sends:
+           {"type": "result", "raw_text": ..., "clean_text": ..., "timings_ms": {...}}
+        """
+        client_ws = web.WebSocketResponse(max_msg_size=16 * 1024 * 1024)
+        await client_ws.prepare(req)
+
+        mode = req.query.get("mode", self.cfg.default_mode)
+        language = req.query.get("language") or None
+        terms = self.glossary_terms()
+        hotword_prompt = build_asr_hotword_prompt(terms)
+
+        # Pre-warm LLM prefix in background while the user speaks!
+        if mode != "raw" and not self.llm.is_running:
+            asyncio.create_task(self.llm.ensure_started(warm_terms=terms))
+
+        pcm_buf = bytearray()
+        latest_segments: dict[int, str] = {}
+        committed_text: str | None = None
+        completed_evt = asyncio.Event()
+
+        async with aiohttp.ClientSession() as http_session:
+            try:
+                asr_ws, session_id = await self.asr.open_realtime(
+                    http_session,
+                    final_prompt=hotword_prompt,
+                    language=language,
+                )
+            except Exception as exc:
+                await client_ws.send_json({"type": "error", "message": str(exc)})
+                await client_ws.close()
+                return client_ws
+
+            await client_ws.send_json({"type": "ready", "session_id": session_id})
+
+            async def relay_asr_events() -> None:
+                nonlocal committed_text
+                try:
+                    async for msg in asr_ws:
+                        if msg.type != aiohttp.WSMsgType.TEXT:
+                            continue
+                        data = json.loads(msg.data)
+                        mtype = data.get("type")
+                        if mtype == "transcription.segment":
+                            seg_id = int(data.get("segment_id", 0))
+                            latest_segments[seg_id] = str(data.get("text", ""))
+                            full_preview = "".join(
+                                latest_segments[k] for k in sorted(latest_segments)
+                            ).strip()
+                            if not client_ws.closed:
+                                await client_ws.send_json(
+                                    {
+                                        "type": "preview",
+                                        "segment_id": seg_id,
+                                        "text": full_preview,
+                                        "is_final": bool(data.get("is_final", False)),
+                                    }
+                                )
+                        elif mtype == "transcription.completed":
+                            committed_text = str(data.get("text", "")).strip()
+                            completed_evt.set()
+                            break
+                        elif mtype == "error":
+                            log.warning("ASR realtime error: %s", data)
+                except Exception as exc:
+                    log.debug("ASR relay closed: %s", exc)
+                finally:
+                    completed_evt.set()
+
+            relay_task = asyncio.create_task(relay_asr_events())
+
+            try:
+                async for msg in client_ws:
+                    if msg.type == aiohttp.WSMsgType.BINARY:
+                        pcm_buf.extend(msg.data)
+                        await self.asr.send_pcm16_chunk(asr_ws, msg.data)
+                    elif msg.type == aiohttp.WSMsgType.TEXT:
+                        ctrl = json.loads(msg.data)
+                        ctype = ctrl.get("type")
+                        if ctype == "start":
+                            mode = str(ctrl.get("mode", mode))
+                        elif ctype == "cancel":
+                            await client_ws.send_json({"type": "cancelled"})
+                            break
+                        elif ctype == "commit":
+                            mode = str(ctrl.get("mode", mode))
+                            t_release = time.perf_counter()
+                            duration_s = round(len(pcm_buf) / (self.cfg.sample_rate * 2.0), 2)
+
+                            if len(pcm_buf) < 1600:  # < 50ms audio
+                                await client_ws.send_json(
+                                    {
+                                        "type": "result",
+                                        "duration_s": duration_s,
+                                        "raw_text": "",
+                                        "clean_text": "",
+                                        "timings_ms": {"asr_release_ms": 0.0, "llm_ms": 0.0, "release_e2e_ms": 0.0},
+                                    }
+                                )
+                                break
+
+                            # Use Voxt Final-Reuse pattern while realtime WS is still open!
+                            raw_text = ""
+                            asr_release_ms = 0.0
+                            use_final_reuse = bool(ctrl.get("final_reuse", True))
+                            if use_final_reuse and session_id:
+                                wav_bytes = pcm16_to_wav_bytes(
+                                    bytes(pcm_buf),
+                                    sample_rate=self.cfg.sample_rate,
+                                    channels=self.cfg.channels,
+                                )
+                                raw_text, asr_release_ms = await self.asr.transcribe_wav_bytes(
+                                    wav_bytes,
+                                    prompt=hotword_prompt,
+                                    language=language,
+                                    realtime_session=session_id,
+                                    guess_auto_language=(language is None),
+                                )
+                            else:
+                                t_ws = time.perf_counter()
+                                await asr_ws.send_json({"type": "transcription.done"})
+                                await asyncio.wait_for(completed_evt.wait(), timeout=30.0)
+                                raw_text = committed_text or ""
+                                asr_release_ms = round((time.perf_counter() - t_ws) * 1000.0, 1)
+
+                            clean_text, llm_info = await self._run_stage2(raw_text, mode, terms)
+                            release_e2e_ms = round((time.perf_counter() - t_release) * 1000.0, 1)
+                            timings = {
+                                "asr_release_ms": asr_release_ms,
+                                **llm_info,
+                                "release_e2e_ms": release_e2e_ms,
+                            }
+                            hist_id = self.store.record_history(
+                                source="stream",
+                                mode=mode,
+                                duration_s=duration_s,
+                                raw_text=raw_text,
+                                clean_text=clean_text,
+                                timings_ms=timings,
+                                asr_model=self.cfg.asr_model_repo,
+                                llm_model=self.cfg.llm_model_repo if mode != "raw" else None,
+                            )
+                            await client_ws.send_json(
+                                {
+                                    "type": "result",
+                                    "id": hist_id,
+                                    "mode": mode,
+                                    "duration_s": duration_s,
+                                    "raw_text": raw_text,
+                                    "clean_text": clean_text,
+                                    "timings_ms": timings,
+                                }
+                            )
+                            break
+            finally:
+                if not asr_ws.closed:
+                    await asr_ws.close()
+                relay_task.cancel()
+                try:
+                    await relay_task
+                except asyncio.CancelledError:
+                    pass
+
+        return client_ws
+
+    async def run(self, *, warmup: bool = False) -> None:
+        SOTTO_HOME.mkdir(parents=True, exist_ok=True)
+        if SOCKET_PATH.exists():
+            SOCKET_PATH.unlink()
+
+        app = web.Application()
+        app.router.add_get("/v1/health", self.handle_health)
+        app.router.add_get("/v1/status", self.handle_status)
+        app.router.add_post("/v1/warmup", self.handle_warmup)
+        app.router.add_post("/v1/unload", self.handle_unload)
+        app.router.add_post("/v1/shutdown", self.handle_shutdown)
+        app.router.add_post("/v1/dictate/file", self.handle_dictate_file)
+        app.router.add_get("/v1/dictate/stream", self.handle_dictate_stream)
+
+        runner = web.AppRunner(app, access_log=None)
+        await runner.setup()
+        site = web.UnixSite(runner, str(SOCKET_PATH))
+        await site.start()
+        PID_PATH.write_text(str(os.getpid()), encoding="utf-8")
+        log.info("sottod listening on %s (pid=%d)", SOCKET_PATH, os.getpid())
+
+        loop = asyncio.get_running_loop()
+        for sig in (signal.SIGTERM, signal.SIGINT):
+            try:
+                loop.add_signal_handler(sig, self.stop_event.set)
+            except NotImplementedError:
+                pass
+
+        watchdog_task = asyncio.create_task(self.idle_watchdog())
+        if warmup:
+            log.info("Pre-warming ASR and Stage-2 LLM...")
+            terms = self.glossary_terms()
+            await asyncio.gather(
+                self.asr.ensure_started(),
+                self.llm.ensure_started(warm_terms=terms),
+            )
+            log.info("Warmup complete.")
+
+        try:
+            await self.stop_event.wait()
+        finally:
+            log.info("Shutting down sottod and supervised workers...")
+            watchdog_task.cancel()
+            await asyncio.gather(self.asr.stop(), self.llm.stop(), return_exceptions=True)
+            await runner.cleanup()
+            for p in (SOCKET_PATH, PID_PATH):
+                if p.exists():
+                    p.unlink()
+            log.info("sottod stopped.")
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="sottod — Sotto local inference orchestrator daemon")
+    parser.add_argument("--warm", action="store_true", help="Pre-warm ASR and LLM on startup")
+    parser.add_argument("--log-file", default=None, help="Redirect logs to file")
+    args = parser.parse_args()
+
+    if args.log_file:
+        fh = logging.FileHandler(args.log_file, encoding="utf-8")
+        fh.setFormatter(logging.Formatter("%(asctime)s [sottod] %(levelname)s %(message)s"))
+        logging.getLogger().addHandler(fh)
+
+    cfg = SottoConfig.load()
+    daemon = SottoDaemon(cfg)
+    asyncio.run(daemon.run(warmup=args.warm))
+
+
+if __name__ == "__main__":
+    main()

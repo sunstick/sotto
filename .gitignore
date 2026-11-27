@@ -1,0 +1,22 @@
+# Local environments & build artifacts
+.venv/
+.build/
+.runtime/
+__pycache__/
+*.py[cod]
+*.egg-info/
+dist/
+build/
+
+# Benchmark binary assets & local run artifacts
+bench/audio/*.wav
+bench/audio/*.aiff
+bench/audio/manifest.json
+bench/models/
+bench/results/
+
+# OS & editor files
+.DS_Store
+.idea/
+.vscode/
+*.swp
