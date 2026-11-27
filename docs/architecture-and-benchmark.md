@@ -69,6 +69,16 @@ After implementing `sottod` with `qwen3_asr_server`'s `/v1/realtime` WebSocket +
 | **Offline file · 4.53s bilingual (`raw`, no LLM)** | 246 ms | **`249.5 ms`** | — |
 | **Warm dual-server unified memory → after `sotto unload --target llm`** | — | **`3,343 MB` → `776 MB`** | **-2.57 GB instant** |
 
+### 2.5 Phase 2 Verified Clause-Level Streaming Pipelining & Command Mode
+
+Running the 25.14s long dictation clip (`04_long_list_dictation.wav`) in real-time over `/v1/dictate/stream` (`Qwen3-ASR-0.6B-4bit` + `Qwen3-4B-Instruct-2507-4bit`):
+
+| Mode | Pipelined Clauses Reused | Release ASR | **Release Stage-2 LLM** | **Total Release E2E** | Unified Mem (3 LRU prefixes) |
+| :--- | :---: | :---: | :---: | :---: | :---: |
+| `pipeline=False` (Phase 1) | 0 / 0 | 665.0 ms | 3,739.5 ms | 4,412.3 ms | 3,349 MB |
+| **`pipeline=True` (Phase 2)** | **4 / 4** | 1,457.2 ms | **`200.4 ms` (18.7× faster)** | **`1,659.2 ms` (2.66× faster)** | 3,577 MB |
+| **Voice Command Mode (`sotto cmd`, warm KV hit)** | — | — | **`880.6 ms`** | **`880.6 ms`** | 3,577 MB |
+
 ---
 
 ## 3. Five Key Engineering Discoveries from Real Hardware Testing

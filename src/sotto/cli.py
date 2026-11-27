@@ -23,7 +23,9 @@ from sotto.store import SottoStore
 
 app = typer.Typer(help="Sotto — 100% local Wispr Flow powered by sglang-omni MLX", no_args_is_help=True)
 dict_app = typer.Typer(help="Manage personal dictionary / hotwords")
+snippet_app = typer.Typer(help="Manage voice snippets (trigger -> expansion)")
 app.add_typer(dict_app, name="dict")
+app.add_typer(snippet_app, name="snippet")
 
 console = Console()
 
@@ -34,6 +36,13 @@ def _copy_to_clipboard(text: str) -> bool:
         return True
     except Exception:
         return False
+
+
+def _read_clipboard() -> str:
+    try:
+        return subprocess.check_output(["pbpaste"]).decode("utf-8")
+    except Exception:
+        return ""
 
 
 def _unix_session() -> aiohttp.ClientSession:
@@ -168,7 +177,7 @@ def status() -> None:
     table.add_row(
         "sottod",
         "[green]running[/green]",
-        f"uptime {d['uptime_s']}s | dict {st['dictionary_terms']} terms",
+        f"uptime {d['uptime_s']}s | dict {st['dictionary_terms']} | snippets {st.get('snippets_count', 0)}",
         str(d["pid"]),
         f"{d['memory']['rss_mb'] or '-'} MB",
         f"{d['memory']['footprint_mb'] or '-'} MB",
@@ -194,17 +203,18 @@ def status() -> None:
 def dictate_file(
     path: Path = typer.Argument(..., exists=True, help="Audio file (wav, mp3, m4a, etc.)"),
     mode: str = typer.Option("clean", "--mode", "-m", help="clean | raw"),
+    style: str = typer.Option("default", "--style", "-s", help="default | chat | email | code"),
     copy: bool = typer.Option(False, "--copy/--no-copy", help="Copy cleaned output to macOS clipboard"),
     language: Optional[str] = typer.Option(None, "--language", "-l", help="Optional language hint"),
 ) -> None:
     """Transcribe and clean an audio file through sottod."""
     _ensure_daemon_running(warm=False)
-    with console.status(f"[cyan]Processing {path.name} ({mode})...", spinner="dots"):
+    with console.status(f"[cyan]Processing {path.name} ({mode}/{style})...", spinner="dots"):
         res = asyncio.run(
             _api_json(
                 "POST",
                 "/v1/dictate/file",
-                {"path": str(path), "mode": mode, "language": language},
+                {"path": str(path), "mode": mode, "style": style, "language": language},
                 timeout_s=180.0,
             )
         )
@@ -214,22 +224,87 @@ def dictate_file(
 @app.command()
 def rec(
     mode: str = typer.Option("clean", "--mode", "-m", help="clean | raw"),
+    style: str = typer.Option("default", "--style", "-s", help="default | chat | email | code"),
+    pipeline: bool = typer.Option(True, "--pipeline/--no-pipeline", help="Enable clause-level LLM pipelining during speech"),
     copy: bool = typer.Option(True, "--copy/--no-copy", help="Copy final result to macOS clipboard"),
     language: Optional[str] = typer.Option(None, "--language", "-l", help="Optional language hint"),
     device: Optional[int] = typer.Option(None, "--device", help="Input audio device index"),
 ) -> None:
     """Record from microphone with live sglang-omni preview; press Enter to finish."""
     _ensure_daemon_running(warm=False)
-    res = asyncio.run(_run_live_recording(mode=mode, language=language, device=device))
+    res = asyncio.run(
+        _run_live_recording(
+            mode=mode,
+            style=style,
+            pipeline=pipeline,
+            language=language,
+            device=device,
+        )
+    )
     if res:
         _print_dictation_result(res, copy=copy)
+
+
+@app.command()
+def cmd(
+    text: Optional[str] = typer.Option(None, "--text", "-t", help="Selected text to rewrite"),
+    from_clipboard: bool = typer.Option(False, "--from-clipboard", "-p", help="Read selected text from macOS clipboard"),
+    instruction: Optional[str] = typer.Option(None, "--instruction", "-i", help="Text instruction (skips mic recording)"),
+    audio_file: Optional[Path] = typer.Option(None, "--file", "-f", exists=True, help="Audio file containing spoken instruction"),
+    copy: bool = typer.Option(True, "--copy/--no-copy", help="Copy rewritten text back to clipboard"),
+    device: Optional[int] = typer.Option(None, "--device", help="Input audio device index"),
+) -> None:
+    """Voice Command Mode: rewrite selected/clipboard text using a spoken instruction."""
+    selected = _read_clipboard() if from_clipboard else (text or "")
+    if not selected.strip():
+        console.print("[red]No selected text provided.[/red] Pass --text '...' or --from-clipboard.")
+        raise typer.Exit(code=1)
+
+    _ensure_daemon_running(warm=False)
+    if instruction:
+        with console.status("[cyan]Rewriting text...", spinner="dots"):
+            res = asyncio.run(
+                _api_json(
+                    "POST",
+                    "/v1/command/text",
+                    {"selected_text": selected, "instruction": instruction},
+                    timeout_s=180.0,
+                )
+            )
+    elif audio_file:
+        with console.status(f"[cyan]Running voice command from {audio_file.name}...", spinner="dots"):
+            res = asyncio.run(
+                _api_json(
+                    "POST",
+                    "/v1/dictate/file",
+                    {"path": str(audio_file), "mode": "command", "selected_text": selected},
+                    timeout_s=180.0,
+                )
+            )
+    else:
+        console.print(Panel(selected[:400], title="Selected Text", border_style="blue"))
+        res = asyncio.run(
+            _run_live_recording(
+                mode="command",
+                style="default",
+                pipeline=False,
+                language=None,
+                device=device,
+                selected_text=selected,
+            )
+        )
+    if res:
+        _print_dictation_result(res, copy=copy, title="Rewritten Output")
 
 
 async def _run_live_recording(
     *,
     mode: str,
+    style: str,
+    pipeline: bool,
     language: str | None,
     device: int | None,
+    selected_text: str = "",
 ) -> dict[str, Any] | None:
     import sounddevice as sd
 
@@ -248,7 +323,9 @@ async def _run_live_recording(
     def _audio_cb(indata, _frames, _time_info, _status) -> None:
         loop.call_soon_threadsafe(audio_q.put_nowait, bytes(indata))
 
-    qs = f"?mode={mode}" + (f"&language={language}" if language else "")
+    qs = f"?mode={mode}&style={style}&pipeline={'1' if pipeline else '0'}" + (
+        f"&language={language}" if language else ""
+    )
     async with _unix_session() as session:
         async with session.ws_connect(f"http://localhost/v1/dictate/stream{qs}") as ws:
             first = await ws.receive_json()
@@ -256,15 +333,25 @@ async def _run_live_recording(
                 console.print(f"[red]Stream error:[/red] {first}")
                 return None
 
+            if selected_text:
+                await ws.send_json({"type": "start", "mode": mode, "style": style, "selected_text": selected_text})
+
             preview_text = ""
+            pipelined_n = 0
             t_start = time.perf_counter()
+            title = (
+                "Sotto Voice Command (Speak instruction, press Enter)"
+                if mode == "command"
+                else f"Sotto Live Dictation [{mode}/{style}] (Press Enter to finish)"
+            )
 
             def _render_panel(status_line: str) -> Panel:
                 elapsed = time.perf_counter() - t_start
+                pipe_badge = f"  |  pipelined {pipelined_n} clauses" if pipelined_n else ""
                 body = Text()
-                body.append(f"{status_line}  [{elapsed:.1f}s]\n\n", style="bold cyan")
+                body.append(f"{status_line}  [{elapsed:.1f}s{pipe_badge}]\n\n", style="bold cyan")
                 body.append(preview_text or "(listening...)", style="white" if preview_text else "dim")
-                return Panel(body, title="Sotto Live Dictation (Press Enter to finish)", border_style="cyan")
+                return Panel(body, title=title, border_style="cyan")
 
             threading.Thread(target=_wait_enter, daemon=True).start()
 
@@ -273,7 +360,7 @@ async def _run_live_recording(
 
             with Live(_render_panel("● Recording"), console=console, refresh_per_second=10) as live:
                 async def _recv_loop() -> None:
-                    nonlocal preview_text
+                    nonlocal preview_text, pipelined_n
                     async for msg in ws:
                         if msg.type != aiohttp.WSMsgType.TEXT:
                             continue
@@ -281,6 +368,7 @@ async def _run_live_recording(
                         etype = ev.get("type")
                         if etype == "preview":
                             preview_text = ev.get("text", "")
+                            pipelined_n = int(ev.get("pipelined_clauses", pipelined_n))
                             live.update(_render_panel("● Recording"))
                         elif etype == "result":
                             result_holder["data"] = ev
@@ -319,7 +407,15 @@ async def _run_live_recording(
                     await send_task
 
                 live.update(_render_panel("⟳ Finalizing & cleaning..."))
-                await ws.send_json({"type": "commit", "mode": mode, "final_reuse": True})
+                await ws.send_json(
+                    {
+                        "type": "commit",
+                        "mode": mode,
+                        "style": style,
+                        "selected_text": selected_text,
+                        "final_reuse": True,
+                    }
+                )
                 await asyncio.wait_for(done_evt.wait(), timeout=60.0)
                 recv_task.cancel()
 
@@ -329,20 +425,26 @@ async def _run_live_recording(
             return result_holder.get("data")
 
 
-def _print_dictation_result(res: dict[str, Any], *, copy: bool) -> None:
+def _print_dictation_result(res: dict[str, Any], *, copy: bool, title: str = "Clean Output") -> None:
     t = res.get("timings_ms", {})
     asr_key = "asr_release_ms" if "asr_release_ms" in t else "asr_ms"
     e2e_key = "release_e2e_ms" if "release_e2e_ms" in t else "e2e_ms"
     hit_tag = " [green](KV cache hit)[/green]" if t.get("prefix_cache_hit") else ""
+    pipe_tag = (
+        f" [cyan](pipelined {t['reused_clauses']}/{t['pipelined_clauses']} clauses)[/cyan]"
+        if t.get("pipelined_clauses")
+        else ""
+    )
 
-    console.print(Panel(res.get("clean_text", ""), title="Clean Output", border_style="green"))
+    console.print(Panel(res.get("clean_text", ""), title=title, border_style="green"))
     if res.get("raw_text") and res.get("raw_text") != res.get("clean_text"):
-        console.print(f"[dim]Raw ASR:[/dim] {res['raw_text']}")
+        label = "Instruction" if res.get("mode") == "command" else "Raw ASR"
+        console.print(f"[dim]{label}:[/dim] {res['raw_text']}")
     console.print(
         f"[dim]Audio {res.get('duration_s', 0)}s | "
         f"ASR {t.get(asr_key, 0)}ms | "
         f"LLM {t.get('llm_ms', 0)}ms (TTFT {t.get('llm_ttft_ms', 0)}ms) | "
-        f"Total {t.get(e2e_key, 0)}ms[/dim]{hit_tag}"
+        f"Total {t.get(e2e_key, 0)}ms[/dim]{hit_tag}{pipe_tag}"
     )
     if copy and res.get("clean_text"):
         if _copy_to_clipboard(res["clean_text"]):
@@ -381,6 +483,42 @@ def dict_rm(term: str) -> None:
         console.print(f"[yellow]Removed:[/yellow] {term}")
     else:
         console.print(f"[red]Not found:[/red] {term}")
+
+
+# --- Snippet subcommands ---
+
+@snippet_app.command("list")
+def snippet_list() -> None:
+    """List configured voice snippets."""
+    store = SottoStore()
+    rows = store.list_snippets()
+    if not rows:
+        console.print("[dim]No snippets configured. Add one with: sotto snippet add <trigger> <expansion>[/dim]")
+        return
+    table = Table(title=f"Voice Snippets ({len(rows)})")
+    table.add_column("Trigger", style="bold cyan")
+    table.add_column("Expansion")
+    for r in rows:
+        table.add_row(r["trigger"], r["expansion"])
+    console.print(table)
+
+
+@snippet_app.command("add")
+def snippet_add(trigger: str, expansion: str) -> None:
+    """Add or update a voice snippet."""
+    store = SottoStore()
+    store.add_snippet(trigger, expansion)
+    console.print(f"[green]Saved snippet:[/green] {trigger} -> {expansion}")
+
+
+@snippet_app.command("rm")
+def snippet_rm(trigger: str) -> None:
+    """Remove a voice snippet."""
+    store = SottoStore()
+    if store.remove_snippet(trigger):
+        console.print(f"[yellow]Removed snippet:[/yellow] {trigger}")
+    else:
+        console.print(f"[red]Not found:[/red] {trigger}")
 
 
 @app.command()

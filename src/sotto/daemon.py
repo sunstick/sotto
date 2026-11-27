@@ -20,9 +20,15 @@ import aiohttp
 from aiohttp import web
 
 from sotto.asr_supervisor import ASRSupervisor, get_process_memory
+from sotto.clause_pipeline import ClausePipeline
 from sotto.config import PID_PATH, SOCKET_PATH, SOTTO_HOME, SottoConfig
 from sotto.llm_worker import LLMSupervisor
-from sotto.prompts import build_asr_hotword_prompt, deterministic_cleanup
+from sotto.prompts import (
+    apply_snippets,
+    build_asr_hotword_prompt,
+    deterministic_cleanup,
+    normalize_style,
+)
 from sotto.store import SottoStore
 
 logging.basicConfig(
@@ -97,6 +103,9 @@ class SottoDaemon:
     def glossary_terms(self) -> list[str]:
         return [row["term"] for row in self.store.list_terms()]
 
+    def snippets(self) -> list[dict[str, Any]]:
+        return self.store.list_snippets()
+
     async def idle_watchdog(self) -> None:
         while not self.stop_event.is_set():
             await asyncio.sleep(15.0)
@@ -119,12 +128,35 @@ class SottoDaemon:
                 log.info("Unloading idle Stage-1 ASR server after %ds", self.cfg.asr_idle_unload_s)
                 await self.asr.stop()
 
-    async def _run_stage2(self, raw_text: str, mode: str, terms: list[str]) -> tuple[str, dict[str, Any]]:
-        if not raw_text.strip() or mode == "raw":
-            return deterministic_cleanup(raw_text), {"llm_ms": 0.0, "llm_ttft_ms": 0.0, "prefix_cache_hit": False}
+    async def _run_stage2(
+        self,
+        raw_text: str,
+        mode: str,
+        terms: list[str],
+        *,
+        style: str = "default",
+        selected_text: str = "",
+    ) -> tuple[str, dict[str, Any]]:
+        if not raw_text.strip():
+            return "", {"llm_ms": 0.0, "llm_ttft_ms": 0.0, "prefix_cache_hit": False}
 
-        res = await self.llm.cleanup(raw_text, terms)
-        return res["clean_text"], {
+        if mode == "raw":
+            out = apply_snippets(deterministic_cleanup(raw_text), self.snippets())
+            return out, {"llm_ms": 0.0, "llm_ttft_ms": 0.0, "prefix_cache_hit": False}
+
+        if mode == "command":
+            res = await self.llm.command_rewrite(selected_text, raw_text, terms)
+            return res["clean_text"], {
+                "llm_ms": res["total_ms"],
+                "llm_ttft_ms": res["ttft_ms"],
+                "llm_tps": res["tps"],
+                "cached_prefix_tokens": res["cached_prefix_tokens"],
+                "prefix_cache_hit": res["prefix_cache_hit"],
+            }
+
+        res = await self.llm.cleanup(raw_text, terms, style=style)
+        out = apply_snippets(res["clean_text"], self.snippets())
+        return out, {
             "llm_ms": res["total_ms"],
             "llm_ttft_ms": res["ttft_ms"],
             "llm_tps": res["tps"],
@@ -159,6 +191,7 @@ class SottoDaemon:
                 "llm": llm_st,
                 "combined_footprint_mb": round(total_fp, 1),
                 "dictionary_terms": len(self.glossary_terms()),
+                "snippets_count": len(self.snippets()),
                 "config": {
                     "default_mode": self.cfg.default_mode,
                     "llm_idle_unload_s": self.cfg.llm_idle_unload_s,
@@ -207,6 +240,8 @@ class SottoDaemon:
         body = await req.json()
         file_path = Path(body["path"]).expanduser().resolve()
         mode = str(body.get("mode", self.cfg.default_mode))
+        style = normalize_style(body.get("style"))
+        selected_text = str(body.get("selected_text", ""))
         language = body.get("language")
         if not file_path.exists():
             return web.json_response({"error": f"File not found: {file_path}"}, status=404)
@@ -221,13 +256,15 @@ class SottoDaemon:
             prompt=hotword_prompt,
             language=language,
         )
-        clean_text, llm_info = await self._run_stage2(raw_text, mode, terms)
+        clean_text, llm_info = await self._run_stage2(
+            raw_text, mode, terms, style=style, selected_text=selected_text
+        )
         e2e_ms = round((time.perf_counter() - t_total) * 1000.0, 1)
         timings = {"asr_ms": asr_ms, **llm_info, "e2e_ms": e2e_ms}
 
         hist_id = self.store.record_history(
             source=f"file:{file_path.name}",
-            mode=mode,
+            mode=f"{mode}:{style}" if mode == "clean" and style != "default" else mode,
             duration_s=duration_s,
             raw_text=raw_text,
             clean_text=clean_text,
@@ -239,6 +276,7 @@ class SottoDaemon:
             {
                 "id": hist_id,
                 "mode": mode,
+                "style": style,
                 "duration_s": duration_s,
                 "raw_text": raw_text,
                 "clean_text": clean_text,
@@ -246,28 +284,64 @@ class SottoDaemon:
             }
         )
 
-    async def handle_dictate_stream(self, req: web.Request) -> web.WebSocketResponse:
-        """Live streaming dictation over Unix Socket WS -> sglang_omni_mlx /v1/realtime.
+    async def handle_command_text(self, req: web.Request) -> web.Response:
+        """Direct Command Mode rewrite with text instruction (useful for scripting & Phase-3 quick actions)."""
+        body = await req.json()
+        selected_text = str(body.get("selected_text", ""))
+        instruction = str(body.get("instruction", ""))
+        if not selected_text.strip() or not instruction.strip():
+            return web.json_response(
+                {"error": "Both selected_text and instruction are required"}, status=400
+            )
+        t0 = time.perf_counter()
+        terms = self.glossary_terms()
+        clean_text, llm_info = await self._run_stage2(
+            instruction, "command", terms, selected_text=selected_text
+        )
+        e2e_ms = round((time.perf_counter() - t0) * 1000.0, 1)
+        timings = {"asr_ms": 0.0, **llm_info, "e2e_ms": e2e_ms}
+        hist_id = self.store.record_history(
+            source="cmd:text",
+            mode="command",
+            duration_s=0.0,
+            raw_text=instruction,
+            clean_text=clean_text,
+            timings_ms=timings,
+            asr_model="none",
+            llm_model=self.cfg.llm_model_repo,
+        )
+        return web.json_response(
+            {
+                "id": hist_id,
+                "mode": "command",
+                "raw_text": instruction,
+                "clean_text": clean_text,
+                "timings_ms": timings,
+            }
+        )
 
-        Client protocol:
-        1. Optional JSON config: {"type": "start", "mode": "clean", "language": null}
-        2. Binary frames: raw 16kHz mono PCM16 audio chunks
-        3. Server pushes: {"type": "ready", "session_id": "..."} and {"type": "preview", "text": "..."}
-        4. Client sends: {"type": "commit", "mode": "clean"} (or "cancel")
-        5. Server runs Final Reuse ASR + Stage-2 KV-cached LLM cleanup and sends:
-           {"type": "result", "raw_text": ..., "clean_text": ..., "timings_ms": {...}}
-        """
+    async def handle_dictate_stream(self, req: web.Request) -> web.WebSocketResponse:
+        """Live streaming dictation & Command Mode over Unix Socket WS -> sglang_omni_mlx /v1/realtime."""
         client_ws = web.WebSocketResponse(max_msg_size=16 * 1024 * 1024)
         await client_ws.prepare(req)
 
         mode = req.query.get("mode", self.cfg.default_mode)
+        style = normalize_style(req.query.get("style"))
         language = req.query.get("language") or None
+        use_pipeline = req.query.get("pipeline", "1") not in ("0", "false", "False")
+        selected_text = ""
+
         terms = self.glossary_terms()
         hotword_prompt = build_asr_hotword_prompt(terms)
 
-        # Pre-warm LLM prefix in background while the user speaks!
         if mode != "raw" and not self.llm.is_running:
             asyncio.create_task(self.llm.ensure_started(warm_terms=terms))
+
+        pipeline: ClausePipeline | None = None
+        if mode == "clean" and use_pipeline:
+            pipeline = ClausePipeline(
+                cleanup_fn=lambda clause: self.llm.cleanup(clause, terms, style=style),
+            )
 
         pcm_buf = bytearray()
         latest_segments: dict[int, str] = {}
@@ -298,17 +372,25 @@ class SottoDaemon:
                         mtype = data.get("type")
                         if mtype == "transcription.segment":
                             seg_id = int(data.get("segment_id", 0))
+                            is_final = bool(data.get("is_final", False))
                             latest_segments[seg_id] = str(data.get("text", ""))
                             full_preview = "".join(
                                 latest_segments[k] for k in sorted(latest_segments)
                             ).strip()
+                            newly_pipelined = 0
+                            if pipeline is not None and full_preview:
+                                newly_pipelined = pipeline.on_preview(
+                                    full_preview, segment_is_final=is_final
+                                )
                             if not client_ws.closed:
                                 await client_ws.send_json(
                                     {
                                         "type": "preview",
                                         "segment_id": seg_id,
                                         "text": full_preview,
-                                        "is_final": bool(data.get("is_final", False)),
+                                        "is_final": is_final,
+                                        "pipelined_clauses": pipeline.locked_count if pipeline else 0,
+                                        "newly_pipelined": newly_pipelined,
                                     }
                                 )
                         elif mtype == "transcription.completed":
@@ -334,27 +416,41 @@ class SottoDaemon:
                         ctype = ctrl.get("type")
                         if ctype == "start":
                             mode = str(ctrl.get("mode", mode))
+                            style = normalize_style(ctrl.get("style", style))
+                            selected_text = str(ctrl.get("selected_text", selected_text))
+                            if mode != "clean" and pipeline is not None:
+                                await pipeline.cancel()
+                                pipeline = None
                         elif ctype == "cancel":
+                            if pipeline is not None:
+                                await pipeline.cancel()
                             await client_ws.send_json({"type": "cancelled"})
                             break
                         elif ctype == "commit":
                             mode = str(ctrl.get("mode", mode))
+                            style = normalize_style(ctrl.get("style", style))
+                            selected_text = str(ctrl.get("selected_text", selected_text))
                             t_release = time.perf_counter()
                             duration_s = round(len(pcm_buf) / (self.cfg.sample_rate * 2.0), 2)
 
-                            if len(pcm_buf) < 1600:  # < 50ms audio
+                            if len(pcm_buf) < 1600:
+                                if pipeline is not None:
+                                    await pipeline.cancel()
                                 await client_ws.send_json(
                                     {
                                         "type": "result",
                                         "duration_s": duration_s,
                                         "raw_text": "",
                                         "clean_text": "",
-                                        "timings_ms": {"asr_release_ms": 0.0, "llm_ms": 0.0, "release_e2e_ms": 0.0},
+                                        "timings_ms": {
+                                            "asr_release_ms": 0.0,
+                                            "llm_ms": 0.0,
+                                            "release_e2e_ms": 0.0,
+                                        },
                                     }
                                 )
                                 break
 
-                            # Use Voxt Final-Reuse pattern while realtime WS is still open!
                             raw_text = ""
                             asr_release_ms = 0.0
                             use_final_reuse = bool(ctrl.get("final_reuse", True))
@@ -378,7 +474,20 @@ class SottoDaemon:
                                 raw_text = committed_text or ""
                                 asr_release_ms = round((time.perf_counter() - t_ws) * 1000.0, 1)
 
-                            clean_text, llm_info = await self._run_stage2(raw_text, mode, terms)
+                            if mode == "clean" and pipeline is not None:
+                                clean_text, llm_info = await pipeline.finalize(raw_text)
+                                clean_text = apply_snippets(clean_text, self.snippets())
+                            else:
+                                if pipeline is not None:
+                                    await pipeline.cancel()
+                                clean_text, llm_info = await self._run_stage2(
+                                    raw_text,
+                                    mode,
+                                    terms,
+                                    style=style,
+                                    selected_text=selected_text,
+                                )
+
                             release_e2e_ms = round((time.perf_counter() - t_release) * 1000.0, 1)
                             timings = {
                                 "asr_release_ms": asr_release_ms,
@@ -386,8 +495,8 @@ class SottoDaemon:
                                 "release_e2e_ms": release_e2e_ms,
                             }
                             hist_id = self.store.record_history(
-                                source="stream",
-                                mode=mode,
+                                source="stream:cmd" if mode == "command" else "stream",
+                                mode=f"{mode}:{style}" if mode == "clean" and style != "default" else mode,
                                 duration_s=duration_s,
                                 raw_text=raw_text,
                                 clean_text=clean_text,
@@ -400,6 +509,7 @@ class SottoDaemon:
                                     "type": "result",
                                     "id": hist_id,
                                     "mode": mode,
+                                    "style": style,
                                     "duration_s": duration_s,
                                     "raw_text": raw_text,
                                     "clean_text": clean_text,
@@ -408,6 +518,8 @@ class SottoDaemon:
                             )
                             break
             finally:
+                if pipeline is not None:
+                    await pipeline.cancel()
                 if not asr_ws.closed:
                     await asr_ws.close()
                 relay_task.cancel()
@@ -430,6 +542,7 @@ class SottoDaemon:
         app.router.add_post("/v1/unload", self.handle_unload)
         app.router.add_post("/v1/shutdown", self.handle_shutdown)
         app.router.add_post("/v1/dictate/file", self.handle_dictate_file)
+        app.router.add_post("/v1/command/text", self.handle_command_text)
         app.router.add_get("/v1/dictate/stream", self.handle_dictate_stream)
 
         runner = web.AppRunner(app, access_log=None)

@@ -80,6 +80,30 @@ class SottoStore:
         for t in default_terms:
             self.add_term(t)
 
+    # --- Snippets ---
+    def list_snippets(self) -> list[dict[str, Any]]:
+        with self._connect() as conn:
+            rows = conn.execute(
+                "SELECT trigger, expansion, created_at FROM snippets ORDER BY trigger COLLATE NOCASE"
+            ).fetchall()
+        return [dict(r) for r in rows]
+
+    def add_snippet(self, trigger: str, expansion: str) -> None:
+        trigger = trigger.strip()
+        if not trigger:
+            return
+        with self._connect() as conn:
+            conn.execute(
+                "INSERT INTO snippets (trigger, expansion, created_at) VALUES (?, ?, ?) "
+                "ON CONFLICT(trigger) DO UPDATE SET expansion=excluded.expansion",
+                (trigger, expansion, time.time()),
+            )
+
+    def remove_snippet(self, trigger: str) -> bool:
+        with self._connect() as conn:
+            cur = conn.execute("DELETE FROM snippets WHERE trigger = ?", (trigger.strip(),))
+        return cur.rowcount > 0
+
     # --- History ---
     def record_history(
         self,

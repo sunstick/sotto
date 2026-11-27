@@ -1,8 +1,9 @@
-"""Standalone supervised Stage-2 MLX LLM cleanup worker with persistent KV prefix caching."""
+"""Standalone supervised Stage-2 MLX LLM worker with multi-task LRU KV prefix caching."""
 from __future__ import annotations
 
 import argparse
 import asyncio
+from collections import OrderedDict
 import hashlib
 import json
 import os
@@ -18,17 +19,39 @@ import aiohttp
 from aiohttp import web
 
 from sotto.asr_supervisor import get_process_memory
-from sotto.prompts import build_cleanup_messages, deterministic_cleanup
+from sotto.prompts import (
+    build_cleanup_messages,
+    build_command_messages,
+    deterministic_cleanup,
+    normalize_style,
+)
 
 
 # ============================================================================
-# In-process MLX KV-Prefix-Cached Cleanup Engine (runs inside llm_worker proc)
+# In-process MLX LRU KV-Prefix-Cached Engine (runs inside llm_worker proc)
 # ============================================================================
 
-class CachedMLXCleaner:
-    """Keeps the static System Prompt + Few-Shot + Glossary KV cache warm across requests."""
+@dataclass
+class CachedPrefix:
+    tokens: list[int]
+    prompt_cache: list[Any]
 
-    def __init__(self, model_repo: str, *, disable_thinking: bool = False, cache_limit_mb: int = 512) -> None:
+
+class CachedMLXWorkerEngine:
+    """Keeps up to `max_cached_prefixes` static KV prefixes warm across requests.
+
+    Supports both dictation cleanup (per style + glossary) and voice Command Mode
+    with O(1) `trim_prompt_cache` rollback after every generation.
+    """
+
+    def __init__(
+        self,
+        model_repo: str,
+        *,
+        disable_thinking: bool = False,
+        cache_limit_mb: int = 512,
+        max_cached_prefixes: int = 3,
+    ) -> None:
         import mlx.core as mx
         import mlx_lm
 
@@ -36,13 +59,12 @@ class CachedMLXCleaner:
         self.mlx_lm = mlx_lm
         self.model_repo = model_repo
         self.disable_thinking = disable_thinking
+        self.max_cached_prefixes = max_cached_prefixes
 
         mx.set_cache_limit(cache_limit_mb * 1024 * 1024)
         self.model, self.tokenizer = mlx_lm.load(model_repo)
 
-        self._prefix_hash: str | None = None
-        self._prefix_tokens: list[int] = []
-        self._prompt_cache: list[Any] | None = None
+        self._prefix_lru: OrderedDict[str, CachedPrefix] = OrderedDict()
         self._lock = threading.Lock()
 
     def _apply_template_tokens(self, messages: list[dict[str, str]], add_generation_prompt: bool) -> list[int]:
@@ -57,32 +79,40 @@ class CachedMLXCleaner:
         except TypeError:
             kwargs.pop("enable_thinking", None)
             tokens = self.tokenizer.apply_chat_template(messages, **kwargs)
-        # transformers v5 may return BatchEncoding or list[int]
         if hasattr(tokens, "input_ids"):
             tokens = tokens.input_ids
         if isinstance(tokens, list) and tokens and isinstance(tokens[0], list):
             tokens = tokens[0]
         return [int(t) for t in tokens]
 
-    def _ensure_prefix_cache(self, prefix_messages: list[dict[str, str]]) -> tuple[list[int], list[Any], bool]:
+    def _ensure_prefix_cache(
+        self,
+        prefix_messages: list[dict[str, str]],
+        user_prefix_marker: str,
+    ) -> tuple[str, CachedPrefix | None, bool]:
         from mlx_lm.models.cache import can_trim_prompt_cache, make_prompt_cache
 
         key = hashlib.sha256(
-            json.dumps(prefix_messages, ensure_ascii=False, sort_keys=True).encode("utf-8")
+            json.dumps(
+                {"prefix": prefix_messages, "marker": user_prefix_marker},
+                ensure_ascii=False,
+                sort_keys=True,
+            ).encode("utf-8")
         ).hexdigest()
 
-        if self._prefix_hash == key and self._prompt_cache is not None:
-            return self._prefix_tokens, self._prompt_cache, True
+        if key in self._prefix_lru:
+            self._prefix_lru.move_to_end(key)
+            return key, self._prefix_lru[key], True
 
-        # Derive the exact template-invariant prefix via LCP of two sentinel user turns
-        # starting with completely different bytes (ASCII vs UTF-8 CJK) so BPE never merges
-        # across the boundary and the LCP stops cleanly right after `<transcript>\n`.
+        # Derive exact template-invariant prefix via LCP of two sentinel user turns
+        # starting with completely different bytes (ASCII vs UTF-8 CJK) so BPE never
+        # merges across the boundary.
         sent_a = self._apply_template_tokens(
-            prefix_messages + [{"role": "user", "content": "<transcript>\nAAA\n</transcript>"}],
+            prefix_messages + [{"role": "user", "content": f"{user_prefix_marker}AAA\n"}],
             add_generation_prompt=True,
         )
         sent_b = self._apply_template_tokens(
-            prefix_messages + [{"role": "user", "content": "<transcript>\n中中中\n</transcript>"}],
+            prefix_messages + [{"role": "user", "content": f"{user_prefix_marker}中中中\n"}],
             add_generation_prompt=True,
         )
         lcp = 0
@@ -91,14 +121,11 @@ class CachedMLXCleaner:
                 break
             lcp += 1
         prefix_tokens = sent_a[:lcp]
-        prompt_cache = make_prompt_cache(self.model)
-        if not can_trim_prompt_cache(prompt_cache):
-            self._prefix_hash = None
-            self._prefix_tokens = []
-            self._prompt_cache = None
-            return [], prompt_cache, False
 
-        # Prefill the static prefix once in chunks
+        prompt_cache = make_prompt_cache(self.model)
+        if not can_trim_prompt_cache(prompt_cache) or len(prefix_tokens) == 0:
+            return key, None, False
+
         mx = self.mx
         tokens_arr = mx.array(prefix_tokens)[None]
         step_size = 512
@@ -109,36 +136,40 @@ class CachedMLXCleaner:
             del logits
         mx.clear_cache()
 
-        self._prefix_hash = key
-        self._prefix_tokens = prefix_tokens
-        self._prompt_cache = prompt_cache
-        return self._prefix_tokens, self._prompt_cache, False
+        entry = CachedPrefix(tokens=prefix_tokens, prompt_cache=prompt_cache)
+        self._prefix_lru[key] = entry
+        while len(self._prefix_lru) > self.max_cached_prefixes:
+            self._prefix_lru.popitem(last=False)
+            mx.clear_cache()
+        return key, entry, False
 
-    def cleanup(self, raw_text: str, terms: list[str], max_tokens: int = 384) -> dict[str, Any]:
+    def _run_with_prefix(
+        self,
+        prefix_msgs: list[dict[str, str]],
+        user_msgs: list[dict[str, str]],
+        user_prefix_marker: str,
+        max_tokens: int,
+    ) -> dict[str, Any]:
         from mlx_lm.models.cache import trim_prompt_cache
         from mlx_lm.sample_utils import make_sampler
 
         with self._lock:
             t0 = time.perf_counter()
-            prefix_msgs, user_msgs = build_cleanup_messages(raw_text, terms)
             full_tokens = self._apply_template_tokens(prefix_msgs + user_msgs, add_generation_prompt=True)
+            key, entry, cache_hit = self._ensure_prefix_cache(prefix_msgs, user_prefix_marker)
 
-            prefix_tokens, prompt_cache, cache_hit = self._ensure_prefix_cache(prefix_msgs)
-
-            # Verify exact token prefix match before using the cached KV state
             use_cache = (
-                self._prompt_cache is not None
-                and len(prefix_tokens) > 0
-                and len(full_tokens) > len(prefix_tokens)
-                and full_tokens[: len(prefix_tokens)] == prefix_tokens
+                entry is not None
+                and len(entry.tokens) > 0
+                and len(full_tokens) > len(entry.tokens)
+                and full_tokens[: len(entry.tokens)] == entry.tokens
             )
 
             if use_cache:
-                assert self._prompt_cache is not None
-                delta_tokens = full_tokens[len(prefix_tokens) :]
-                prompt_for_gen = delta_tokens
-                gen_cache = self._prompt_cache
-                cached_n = len(prefix_tokens)
+                assert entry is not None
+                prompt_for_gen = full_tokens[len(entry.tokens) :]
+                gen_cache = entry.prompt_cache
+                cached_n = len(entry.tokens)
             else:
                 prompt_for_gen = full_tokens
                 gen_cache = None
@@ -163,21 +194,19 @@ class CachedMLXCleaner:
                         pieces.append(resp.text)
                     gen_tokens += 1
             finally:
-                if use_cache and self._prompt_cache is not None:
-                    cur_offset = getattr(self._prompt_cache[0], "offset", len(prefix_tokens))
-                    excess = cur_offset - len(prefix_tokens)
+                if use_cache and entry is not None:
+                    cur_offset = getattr(entry.prompt_cache[0], "offset", len(entry.tokens))
+                    excess = cur_offset - len(entry.tokens)
                     if excess > 0:
-                        trim_prompt_cache(self._prompt_cache, excess)
+                        trim_prompt_cache(entry.prompt_cache, excess)
                     elif excess < 0:
-                        # Safety reset if cache drifted
-                        self._prefix_hash = None
-                        self._prompt_cache = None
+                        self._prefix_lru.pop(key, None)
 
             total_ms = (time.perf_counter() - t0) * 1000.0
             gen_s = max((total_ms - (ttft_ms or 0.0)) / 1000.0, 1e-4)
-            clean_text = deterministic_cleanup("".join(pieces))
+            output_text = deterministic_cleanup("".join(pieces))
             return {
-                "clean_text": clean_text,
+                "clean_text": output_text,
                 "ttft_ms": round(ttft_ms or total_ms, 1),
                 "total_ms": round(total_ms, 1),
                 "prompt_tokens": len(full_tokens),
@@ -186,6 +215,32 @@ class CachedMLXCleaner:
                 "gen_tokens": gen_tokens,
                 "tps": round(gen_tokens / gen_s, 1) if gen_tokens > 1 else 0.0,
             }
+
+    def cleanup(self, raw_text: str, terms: list[str], *, style: str = "default", max_tokens: int = 384) -> dict[str, Any]:
+        prefix_msgs, user_msgs, marker = build_cleanup_messages(raw_text, terms, style=style)
+        return self._run_with_prefix(prefix_msgs, user_msgs, marker, max_tokens)
+
+    def command_rewrite(
+        self,
+        selected_text: str,
+        instruction: str,
+        terms: list[str],
+        *,
+        max_tokens: int = 512,
+    ) -> dict[str, Any]:
+        prefix_msgs, user_msgs, marker = build_command_messages(selected_text, instruction, terms)
+        return self._run_with_prefix(prefix_msgs, user_msgs, marker, max_tokens)
+
+    def warm_prefix(self, terms: list[str], *, style: str = "default") -> dict[str, Any]:
+        prefix_msgs, _, marker = build_cleanup_messages("", terms, style=style)
+        t0 = time.perf_counter()
+        with self._lock:
+            _, entry, hit = self._ensure_prefix_cache(prefix_msgs, marker)
+        return {
+            "cached_prefix_tokens": len(entry.tokens) if entry else 0,
+            "cache_hit": hit,
+            "ms": round((time.perf_counter() - t0) * 1000.0, 1),
+        }
 
 
 # ============================================================================
@@ -200,8 +255,8 @@ def _emit(obj: dict[str, Any]) -> None:
 async def _serve_worker(args: argparse.Namespace) -> None:
     t_start = time.perf_counter()
     try:
-        cleaner = await asyncio.to_thread(
-            CachedMLXCleaner,
+        engine = await asyncio.to_thread(
+            CachedMLXWorkerEngine,
             args.model,
             disable_thinking=args.disable_thinking,
             cache_limit_mb=args.cache_limit_mb,
@@ -222,29 +277,36 @@ async def _serve_worker(args: argparse.Namespace) -> None:
         body = await req.json()
         raw_text = str(body.get("raw_text", ""))
         terms = [str(t) for t in body.get("terms", [])]
+        style = normalize_style(body.get("style"))
         max_tokens = int(body.get("max_tokens", args.max_tokens))
-        result = await asyncio.to_thread(cleaner.cleanup, raw_text, terms, max_tokens)
+        result = await asyncio.to_thread(
+            engine.cleanup, raw_text, terms, style=style, max_tokens=max_tokens
+        )
+        return web.json_response(result)
+
+    async def handle_command(req: web.Request) -> web.Response:
+        body = await req.json()
+        selected_text = str(body.get("selected_text", ""))
+        instruction = str(body.get("instruction", ""))
+        terms = [str(t) for t in body.get("terms", [])]
+        max_tokens = int(body.get("max_tokens", max(args.max_tokens, 512)))
+        result = await asyncio.to_thread(
+            engine.command_rewrite, selected_text, instruction, terms, max_tokens=max_tokens
+        )
         return web.json_response(result)
 
     async def handle_warm_prefix(req: web.Request) -> web.Response:
         body = await req.json()
         terms = [str(t) for t in body.get("terms", [])]
-        prefix_msgs, _ = build_cleanup_messages("", terms)
-        t0 = time.perf_counter()
-        tokens, _, hit = await asyncio.to_thread(cleaner._ensure_prefix_cache, prefix_msgs)
-        return web.json_response(
-            {
-                "cached_prefix_tokens": len(tokens),
-                "cache_hit": hit,
-                "ms": round((time.perf_counter() - t0) * 1000.0, 1),
-            }
-        )
+        style = normalize_style(body.get("style"))
+        result = await asyncio.to_thread(engine.warm_prefix, terms, style=style)
+        return web.json_response(result)
 
     app.router.add_get("/health", handle_health)
     app.router.add_post("/v1/cleanup", handle_cleanup)
+    app.router.add_post("/v1/command", handle_command)
     app.router.add_post("/v1/warm_prefix", handle_warm_prefix)
 
-    # Bind socket (supports --port 0 ephemeral port)
     sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
     sock.bind((args.host, args.port))
@@ -423,28 +485,63 @@ class LLMSupervisor:
             await self.warm_prefix(warm_terms)
         return self._endpoint
 
-    async def warm_prefix(self, terms: list[str]) -> dict[str, Any]:
+    async def warm_prefix(self, terms: list[str], *, style: str = "default") -> dict[str, Any]:
         ep = await self.ensure_started()
         async with aiohttp.ClientSession() as session:
             async with session.post(
                 f"{ep.base_url}/v1/warm_prefix",
-                json={"terms": terms},
+                json={"terms": terms, "style": style},
                 timeout=aiohttp.ClientTimeout(total=60),
             ) as resp:
                 data = await resp.json()
         self.last_used_at = time.time()
         return data
 
-    async def cleanup(self, raw_text: str, terms: list[str], max_tokens: int | None = None) -> dict[str, Any]:
+    async def cleanup(
+        self,
+        raw_text: str,
+        terms: list[str],
+        *,
+        style: str = "default",
+        max_tokens: int | None = None,
+    ) -> dict[str, Any]:
         ep = await self.ensure_started()
         payload = {
             "raw_text": raw_text,
             "terms": terms,
+            "style": style,
             "max_tokens": max_tokens or self.max_tokens,
         }
         async with aiohttp.ClientSession() as session:
             async with session.post(
                 f"{ep.base_url}/v1/cleanup",
+                json=payload,
+                timeout=aiohttp.ClientTimeout(total=120),
+            ) as resp:
+                if resp.status != 200:
+                    raise RuntimeError(f"LLM worker HTTP {resp.status}: {await resp.text()}")
+                data = await resp.json()
+        self.last_used_at = time.time()
+        return data
+
+    async def command_rewrite(
+        self,
+        selected_text: str,
+        instruction: str,
+        terms: list[str],
+        *,
+        max_tokens: int | None = None,
+    ) -> dict[str, Any]:
+        ep = await self.ensure_started()
+        payload = {
+            "selected_text": selected_text,
+            "instruction": instruction,
+            "terms": terms,
+            "max_tokens": max_tokens or max(self.max_tokens, 512),
+        }
+        async with aiohttp.ClientSession() as session:
+            async with session.post(
+                f"{ep.base_url}/v1/command",
                 json=payload,
                 timeout=aiohttp.ClientTimeout(total=120),
             ) as resp:

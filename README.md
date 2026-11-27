@@ -10,7 +10,9 @@
 
 - **100% Local & Private**: Every component — microphone capture, ASR, LLM post-processing, personal dictionary, and history — runs locally on Apple Silicon unified memory.
 - **Native C++ MLX ASR via `sglang-omni`**: Supervises `qwen3_asr_server --supervised` with `--cache-limit-mb 256` and `/v1/realtime` WebSocket live preview + Final Reuse (~180–370 ms release-to-transcript latency).
-- **Persistent System-Prompt KV Prefix Caching**: Stage-2 MLX LLM worker (`sotto.llm_worker`) caches the static system prompt + few-shot examples + personal glossary (~532 tokens) once and resets KV cache in O(1) via `trim_prompt_cache`, cutting TTFT by **~10×** (2,860 ms → 287 ms).
+- **Clause-Level Streaming LLM Pipelining**: On long dictations (20–30s+), stable completed sentences are asynchronously cleaned in the background while you keep speaking — cutting 25s dictation Stage-2 LLM release wait from **3,740 ms → 200 ms** (**18.7× faster LLM release**, **2.66× faster E2E**).
+- **Voice Command Mode, Style Presets & Snippets**: Rewrite selected or clipboard text by speaking an instruction (`sotto cmd --from-clipboard`), switch tones (`--style default | chat | email | code`), and expand custom voice snippets (`sotto snippet`).
+- **Multi-Task LRU KV Prefix Caching**: Stage-2 MLX LLM worker (`sotto.llm_worker`) caches up to 3 static KV prefixes (`clean`, `command`, style presets) via dual-sentinel LCP and resets KV cache in O(1) via `trim_prompt_cache`, cutting TTFT by **~10×** (2,860 ms → 287 ms).
 - **16 GB Unified Memory Friendly**: Runs comfortably alongside Chrome and IDEs (~3.35 GB active with `Qwen3-ASR-0.6B-4bit` + `Qwen3-4B-Instruct-2507-4bit`, ~2.28 GB with `Qwen3-1.7B-4bit`, and auto-unloads idle workers down to ~40 MB).
 - **Decoupled Daemon Architecture**: `sottod` exposes a clean Unix Domain Socket (`~/.sotto/sottod.sock`) HTTP + WebSocket API so today's CLI (`sotto`) and a future native Swift/SwiftUI Menu Bar app share the exact same local inference stack.
 
@@ -41,12 +43,14 @@
 
 Full methodology, model comparisons (`Qwen3-ASR-0.6B`, `Qwen3-ASR-1.7B`, `SenseVoiceSmall`, `Whisper-large-v3-turbo`), and engineering notes are documented in [docs/architecture-and-benchmark.md](docs/architecture-and-benchmark.md).
 
-| Scenario (`Qwen3-ASR-0.6B-4bit` + `Qwen3-4B-Instruct-2507-4bit`) | Without KV Cache | **With `/v1/realtime` + KV Prefix Cache** |
+| Scenario (`Qwen3-ASR-0.6B-4bit` + `Qwen3-4B-Instruct-2507-4bit`) | Baseline (No KV / No Pipeline) | **Sotto (Realtime + KV Cache + Clause Pipeline)** |
 | :--- | :---: | :---: |
-| Live stream · 4.5s bilingual (`clean` mode) | 3,486 ms | **`934 ms`** (ASR 183 ms + LLM 751 ms) |
-| Live stream · 11.8s filler & self-correction (`clean` mode) | 3,928 ms | **`2,029 ms`** (ASR 370 ms + LLM 1,655 ms) |
+| Live stream · 4.5s bilingual (`clean`) | 3,486 ms | **`934 ms`** (ASR 183 ms + LLM 751 ms) |
+| Live stream · 11.8s filler & self-correction (`clean`) | 3,928 ms | **`2,029 ms`** (ASR 370 ms + LLM 1,655 ms) |
+| Live stream · **25.1s long dictation** (`pipeline=True`, 4/4 clauses) | 4,412 ms (LLM 3,740 ms) | **`1,659 ms`** (**LLM 200 ms** — 2.66× E2E speedup) |
+| Voice Command Mode (`sotto cmd`, warm KV prefix) | — | **`881 ms`** |
 | Offline file · 4.5s bilingual (`raw` mode, no LLM) | 246 ms | **`250 ms`** |
-| Active dual-server unified memory (`top MEM`) | — | **`3,347 MB`** (`sottod` 40 + ASR 736 + LLM 2,571 MB) |
+| Active dual-server unified memory (`top MEM`, 3 LRU prefixes) | — | **`3,347–3,577 MB`** (`sottod` 42 + ASR 754 + LLM 2,781 MB) |
 | After `sotto unload --target llm` | — | **`776 MB`** |
 
 ---
@@ -91,19 +95,29 @@ source .venv/bin/activate
 # Start sottod and pre-warm Stage-1 ASR + Stage-2 LLM KV cache (~5–6s)
 sotto up --warm
 
-# Live microphone dictation: live preview in terminal, press Enter to finish & copy to clipboard
+# Live microphone dictation: live preview + clause pipelining, press Enter to finish & copy
 sotto rec
+sotto rec --style chat     # or: default | chat | email | code
 
 # Fast raw dictation (~250ms, skips Stage-2 LLM)
 sotto rec --mode raw
 
+# Voice Command Mode: rewrite text currently in your macOS clipboard by speaking an instruction
+sotto cmd --from-clipboard
+sotto cmd --text "明天下午四点开会对齐一下进度" --instruction "Rewrite as a concise English email"
+
 # Transcribe & clean an audio file (wav, mp3, m4a, ...)
-sotto file path/to/recording.wav --mode clean --copy
+sotto file path/to/recording.wav --mode clean --style email --copy
 
 # Manage personal dictionary (injected into both ASR hotwords & LLM glossary)
 sotto dict list
 sotto dict add "sglang-omni" --note "local omni inference stack"
 sotto dict rm "sglang-omni"
+
+# Manage voice snippets (trigger -> expansion)
+sotto snippet add "my email" "you@example.com"
+sotto snippet list
+sotto snippet rm "my email"
 
 # Inspect unified memory footprint, recent history, or manually free RAM
 sotto status
@@ -135,8 +149,9 @@ python bench/bench_asr.py
 python bench/bench_llm.py
 python bench/bench_e2e.py
 
-# Run full Phase-1 live integration suite (daemon, streaming /v1/realtime, KV cache, unload)
+# Run full Phase-1 & Phase-2 live integration suites
 python tests/test_e2e_phase1.py
+python tests/test_e2e_phase2.py
 ```
 
 ---
@@ -145,7 +160,7 @@ python tests/test_e2e_phase1.py
 
 - [x] **Phase 0**: M2 16 GB empirical benchmarks across `sglang_omni_mlx` ASR servers and local MLX LLMs
 - [x] **Phase 1**: `sottod` daemon, `--supervised` ASR & KV-cached LLM workers, `/v1/realtime` streaming + Final Reuse, SQLite personal dictionary & history, `sotto` CLI
-- [ ] **Phase 2**: Clause-level streaming LLM pipelining (overlap Stage-2 cleanup with ongoing speech for long dictations) & voice-command editing mode
+- [x] **Phase 2**: Clause-level streaming LLM pipelining (2.66× faster 25s dictation), voice Command Mode (`sotto cmd`), tone style presets (`default`/`chat`/`email`/`code`), voice snippets (`sotto snippet`), and multi-task LRU KV prefix cache
 - [ ] **Phase 3**: Native macOS Menu Bar app (`Sotto.app`, Swift + SwiftUI) — global hold-to-talk hotkey (`CGEventTap`), `AVAudioEngine` PCM streaming, non-activating floating waveform HUD (`NSPanel`), and pasteboard-safe text injection
 
 ---
