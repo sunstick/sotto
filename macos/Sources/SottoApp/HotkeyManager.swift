@@ -3,20 +3,19 @@ import Carbon.HIToolbox
 import CoreGraphics
 import Foundation
 
-/// Global hotkey manager supporting TWO backends:
+/// Pure Hold-to-Talk global hotkey manager supporting TWO backends:
 ///
 /// 1. **Zero-Permission Carbon `RegisterEventHotKey`** (`⌥ + Space`, `⌃ + Space` + `+⇧` Command Mode):
 ///    Works on locked-down / corporate MDM Macs with ZERO Accessibility or Input Monitoring permissions.
-///    Supports hybrid Hold-to-Talk (hold > 0.35s & release) AND Tap-to-Toggle (quick tap to lock
-///    hands-free recording, tap again to commit). Temporarily binds `Esc` only while recording.
+///    Hold to talk, release to commit immediately; `Esc` cancels while holding.
 ///
 /// 2. **Accessibility `CGEventTap`** (`Right Option`, `Fn`, `Right Command`):
 ///    Single-modifier hold-to-talk when Accessibility permission is available.
+///    Automatically cancels if another key is pressed (e.g. `⌥ + ←`) so normal shortcuts never misfire.
 final class HotkeyManager {
-    var hotkey: HotkeyChoice = .optionSpace
+    var hotkey: HotkeyChoice = .rightOption
 
     var onPressStart: ((_ isCommand: Bool) -> Void)?
-    var onLockHandsFree: (() -> Void)?
     var onReleaseCommit: (() -> Void)?
     var onCancel: (() -> Void)?
 
@@ -25,17 +24,15 @@ final class HotkeyManager {
     private var runLoopSource: CFRunLoopSource?
     private var isHeld = false
     private var pressStartedAt: TimeInterval = 0
-    private let minimumModifierHoldSeconds: TimeInterval = 0.16
+    private let minimumHoldSeconds: TimeInterval = 0.16
 
     // Carbon RegisterEventHotKey state
     private var carbonHandlerRef: EventHandlerRef?
     private var dictateHotKeyRef: EventHotKeyRef?
     private var commandHotKeyRef: EventHotKeyRef?
     private var escapeHotKeyRef: EventHotKeyRef?
-    private var carbonSessionActive = false
-    private var carbonLocked = false
+    private var carbonHeld = false
     private var carbonPressedAt: TimeInterval = 0
-    private let holdThresholdSeconds: TimeInterval = 0.35
 
     private static let hotKeySignature: OSType = 0x534F5454 // 'SOTT'
     private static let dictateHotKeyID: UInt32 = 1
@@ -61,15 +58,13 @@ final class HotkeyManager {
         stopCarbonHotKeys()
     }
 
-    /// Call when recording finishes externally (e.g. from menu bar button) so toggle state resets.
     func resetSessionState() {
         isHeld = false
-        carbonSessionActive = false
-        carbonLocked = false
+        carbonHeld = false
         unregisterEscapeHotKey()
     }
 
-    // MARK: - Backend 1: Zero-Permission Carbon RegisterEventHotKey
+    // MARK: - Backend 1: Zero-Permission Carbon RegisterEventHotKey (Pure Hold-to-Talk)
 
     private func startCarbonHotKeys() -> Bool {
         var eventTypes = [
@@ -107,7 +102,6 @@ final class HotkeyManager {
             return false
         }
 
-        // Register +Shift variant for Voice Command Mode (reads clipboard/selection)
         let cmdID = EventHotKeyID(signature: Self.hotKeySignature, id: Self.commandHotKeyID)
         _ = RegisterEventHotKey(
             UInt32(kVK_Space),
@@ -134,8 +128,7 @@ final class HotkeyManager {
             RemoveEventHandler(handler)
             carbonHandlerRef = nil
         }
-        carbonSessionActive = false
-        carbonLocked = false
+        carbonHeld = false
     }
 
     private func registerEscapeHotKey() {
@@ -173,9 +166,8 @@ final class HotkeyManager {
 
         let kind = GetEventKind(event)
         if hkID.id == Self.escapeHotKeyID {
-            if kind == UInt32(kEventHotKeyPressed) && carbonSessionActive {
-                carbonSessionActive = false
-                carbonLocked = false
+            if kind == UInt32(kEventHotKeyPressed) && carbonHeld {
+                carbonHeld = false
                 unregisterEscapeHotKey()
                 DispatchQueue.main.async { [weak self] in
                     self?.onCancel?()
@@ -187,45 +179,31 @@ final class HotkeyManager {
         let isCommand = (hkID.id == Self.commandHotKeyID)
 
         if kind == UInt32(kEventHotKeyPressed) {
-            if !carbonSessionActive {
-                // Start recording immediately
-                carbonSessionActive = true
-                carbonLocked = false
-                carbonPressedAt = Date().timeIntervalSinceReferenceDate
-                registerEscapeHotKey()
-                DispatchQueue.main.async { [weak self] in
-                    self?.onPressStart?(isCommand)
-                }
-            } else if carbonLocked {
-                // Second press while hands-free locked -> commit!
-                carbonSessionActive = false
-                carbonLocked = false
-                unregisterEscapeHotKey()
-                DispatchQueue.main.async { [weak self] in
-                    self?.onReleaseCommit?()
-                }
+            guard !carbonHeld else { return }
+            carbonHeld = true
+            carbonPressedAt = Date().timeIntervalSinceReferenceDate
+            registerEscapeHotKey()
+            DispatchQueue.main.async { [weak self] in
+                self?.onPressStart?(isCommand)
             }
         } else if kind == UInt32(kEventHotKeyReleased) {
-            guard carbonSessionActive, !carbonLocked else { return }
+            guard carbonHeld else { return }
+            carbonHeld = false
+            unregisterEscapeHotKey()
             let heldFor = Date().timeIntervalSinceReferenceDate - carbonPressedAt
-            if heldFor >= holdThresholdSeconds {
-                // Hold-to-Talk: user held the combo while speaking -> commit on release
-                carbonSessionActive = false
-                unregisterEscapeHotKey()
+            if heldFor < minimumHoldSeconds {
                 DispatchQueue.main.async { [weak self] in
-                    self?.onReleaseCommit?()
+                    self?.onCancel?()
                 }
             } else {
-                // Quick tap (< 0.35s): lock into hands-free toggle mode!
-                carbonLocked = true
                 DispatchQueue.main.async { [weak self] in
-                    self?.onLockHandsFree?()
+                    self?.onReleaseCommit?()
                 }
             }
         }
     }
 
-    // MARK: - Backend 2: Accessibility CGEventTap (Single Modifier Keys)
+    // MARK: - Backend 2: Accessibility CGEventTap (Single Modifier Hold-to-Talk)
 
     private func startEventTap() -> Bool {
         let mask: CGEventMask =
@@ -281,7 +259,8 @@ final class HotkeyManager {
         let keyCode = event.getIntegerValueField(.keyboardEventKeycode)
 
         if type == .keyDown {
-            if isHeld && keyCode == Int64(kVK_Escape) {
+            // Cancel on Esc OR if user pressed another key (e.g. Option+Arrow shortcut)
+            if isHeld {
                 isHeld = false
                 DispatchQueue.main.async { [weak self] in
                     self?.onCancel?()
@@ -316,7 +295,7 @@ final class HotkeyManager {
         } else if !pressedNow && isHeld {
             isHeld = false
             let heldFor = Date().timeIntervalSinceReferenceDate - pressStartedAt
-            if heldFor < minimumModifierHoldSeconds {
+            if heldFor < minimumHoldSeconds {
                 DispatchQueue.main.async { [weak self] in
                     self?.onCancel?()
                 }

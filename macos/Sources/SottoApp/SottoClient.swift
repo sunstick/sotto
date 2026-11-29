@@ -75,6 +75,72 @@ final class SottoClient {
         let (_, _) = try await session.data(for: req)
     }
 
+    // MARK: - Dictionary & Snippets
+
+    func fetchDictionary() async throws -> [DictionaryEntry] {
+        let (data, resp) = try await session.data(from: baseURL.appendingPathComponent("v1/dictionary"))
+        guard (resp as? HTTPURLResponse)?.statusCode == 200 else {
+            throw URLError(.badServerResponse)
+        }
+        return try JSONDecoder().decode(DictionaryResponse.self, from: data).terms
+    }
+
+    func addDictionaryTerms(_ terms: [String], note: String = "") async throws -> [DictionaryEntry] {
+        var req = URLRequest(url: baseURL.appendingPathComponent("v1/dictionary"))
+        req.httpMethod = "POST"
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        req.httpBody = try JSONSerialization.data(withJSONObject: ["terms": terms, "note": note])
+        let (data, resp) = try await session.data(for: req)
+        guard (resp as? HTTPURLResponse)?.statusCode == 200 else {
+            throw URLError(.badServerResponse)
+        }
+        return try JSONDecoder().decode(DictionaryResponse.self, from: data).terms
+    }
+
+    func removeDictionaryTerm(_ term: String) async throws -> [DictionaryEntry] {
+        var req = URLRequest(url: baseURL.appendingPathComponent("v1/dictionary"))
+        req.httpMethod = "DELETE"
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        req.httpBody = try JSONSerialization.data(withJSONObject: ["term": term])
+        let (data, resp) = try await session.data(for: req)
+        guard (resp as? HTTPURLResponse)?.statusCode == 200 else {
+            throw URLError(.badServerResponse)
+        }
+        return try JSONDecoder().decode(DictionaryResponse.self, from: data).terms
+    }
+
+    func fetchSnippets() async throws -> [SnippetEntry] {
+        let (data, resp) = try await session.data(from: baseURL.appendingPathComponent("v1/snippets"))
+        guard (resp as? HTTPURLResponse)?.statusCode == 200 else {
+            throw URLError(.badServerResponse)
+        }
+        return try JSONDecoder().decode(SnippetsResponse.self, from: data).snippets
+    }
+
+    func addSnippet(trigger: String, expansion: String) async throws -> [SnippetEntry] {
+        var req = URLRequest(url: baseURL.appendingPathComponent("v1/snippets"))
+        req.httpMethod = "POST"
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        req.httpBody = try JSONSerialization.data(withJSONObject: ["trigger": trigger, "expansion": expansion])
+        let (data, resp) = try await session.data(for: req)
+        guard (resp as? HTTPURLResponse)?.statusCode == 200 else {
+            throw URLError(.badServerResponse)
+        }
+        return try JSONDecoder().decode(SnippetsResponse.self, from: data).snippets
+    }
+
+    func removeSnippet(trigger: String) async throws -> [SnippetEntry] {
+        var req = URLRequest(url: baseURL.appendingPathComponent("v1/snippets"))
+        req.httpMethod = "DELETE"
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        req.httpBody = try JSONSerialization.data(withJSONObject: ["trigger": trigger])
+        let (data, resp) = try await session.data(for: req)
+        guard (resp as? HTTPURLResponse)?.statusCode == 200 else {
+            throw URLError(.badServerResponse)
+        }
+        return try JSONDecoder().decode(SnippetsResponse.self, from: data).snippets
+    }
+
     // MARK: - Streaming Session
 
     func openDictationStream(mode: String, style: String, pipeline: Bool) -> URLSessionWebSocketTask {

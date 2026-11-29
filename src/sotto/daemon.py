@@ -249,6 +249,63 @@ class SottoDaemon:
             limit = 15
         return web.json_response({"items": self.store.recent_history(limit=limit)})
 
+    def _schedule_prefix_rewarm(self) -> None:
+        """If Stage-2 LLM is currently warm, refresh its cached KV prefix in the background."""
+        if self.llm.is_running:
+            terms = self.glossary_terms()
+            asyncio.create_task(self.llm.warm_prefix(terms))
+
+    async def handle_dictionary_list(self, _req: web.Request) -> web.Response:
+        return web.json_response({"terms": self.store.list_terms()})
+
+    async def handle_dictionary_add(self, req: web.Request) -> web.Response:
+        body = await req.json()
+        added: list[str] = []
+        note = str(body.get("note", "")).strip()
+        raw_terms = body.get("terms")
+        if isinstance(raw_terms, list):
+            candidates = [str(t).strip() for t in raw_terms if str(t).strip()]
+        else:
+            single = str(body.get("term", "")).strip()
+            candidates = [single] if single else []
+        if not candidates:
+            return web.json_response({"error": "term or terms is required"}, status=400)
+        for t in candidates:
+            self.store.add_term(t, note)
+            added.append(t)
+        self._schedule_prefix_rewarm()
+        return web.json_response({"added": added, "terms": self.store.list_terms()})
+
+    async def handle_dictionary_delete(self, req: web.Request) -> web.Response:
+        body = await req.json()
+        term = str(body.get("term", "")).strip()
+        if not term:
+            return web.json_response({"error": "term is required"}, status=400)
+        removed = self.store.remove_term(term)
+        if removed:
+            self._schedule_prefix_rewarm()
+        return web.json_response({"removed": removed, "terms": self.store.list_terms()})
+
+    async def handle_snippets_list(self, _req: web.Request) -> web.Response:
+        return web.json_response({"snippets": self.store.list_snippets()})
+
+    async def handle_snippets_add(self, req: web.Request) -> web.Response:
+        body = await req.json()
+        trigger = str(body.get("trigger", "")).strip()
+        expansion = str(body.get("expansion", ""))
+        if not trigger or not expansion:
+            return web.json_response({"error": "trigger and expansion are required"}, status=400)
+        self.store.add_snippet(trigger, expansion)
+        return web.json_response({"snippets": self.store.list_snippets()})
+
+    async def handle_snippets_delete(self, req: web.Request) -> web.Response:
+        body = await req.json()
+        trigger = str(body.get("trigger", "")).strip()
+        if not trigger:
+            return web.json_response({"error": "trigger is required"}, status=400)
+        removed = self.store.remove_snippet(trigger)
+        return web.json_response({"removed": removed, "snippets": self.store.list_snippets()})
+
     async def handle_dictate_file(self, req: web.Request) -> web.Response:
         body = await req.json()
         file_path = Path(body["path"]).expanduser().resolve()
@@ -552,6 +609,12 @@ class SottoDaemon:
         app.router.add_get("/v1/health", self.handle_health)
         app.router.add_get("/v1/status", self.handle_status)
         app.router.add_get("/v1/history", self.handle_history)
+        app.router.add_get("/v1/dictionary", self.handle_dictionary_list)
+        app.router.add_post("/v1/dictionary", self.handle_dictionary_add)
+        app.router.add_delete("/v1/dictionary", self.handle_dictionary_delete)
+        app.router.add_get("/v1/snippets", self.handle_snippets_list)
+        app.router.add_post("/v1/snippets", self.handle_snippets_add)
+        app.router.add_delete("/v1/snippets", self.handle_snippets_delete)
         app.router.add_post("/v1/warmup", self.handle_warmup)
         app.router.add_post("/v1/unload", self.handle_unload)
         app.router.add_post("/v1/shutdown", self.handle_shutdown)

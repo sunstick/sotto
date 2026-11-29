@@ -143,7 +143,7 @@ struct MenuBarView: View {
                     .controlSize(.mini)
                 }
             } else {
-                Text("Hold or tap \(controller.hotkeyChoice.shortHint) → copies clean text, then press ⌘V.")
+                Text("Hold \(controller.hotkeyChoice.shortHint) → copies clean text, then press ⌘V.")
                     .font(.system(size: 10.5))
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
@@ -307,21 +307,24 @@ struct MenuBarView: View {
                 .font(.system(size: 12))
                 .controlSize(.small)
 
-            Toggle("Auto-finish on silence (Locked mode)", isOn: $controller.autoStopOnSilence)
-                .font(.system(size: 12))
-                .controlSize(.small)
-
             Toggle("Chime when text is ready", isOn: $controller.soundCueEnabled)
                 .font(.system(size: 12))
                 .controlSize(.small)
 
-            Text(
-                controller.hotkeyChoice.requiresAccessibility
-                    ? "Hold \(controller.hotkeyChoice.shortHint)"
-                    : "Hold or tap \(controller.hotkeyChoice.shortHint) · Esc to cancel"
-            )
-            .font(.system(size: 10.5))
-            .foregroundStyle(.tertiary)
+            HStack {
+                Button {
+                    controller.openDictionaryWindow()
+                } label: {
+                    let count = controller.daemonStatus?.dictionary_terms ?? controller.dictionaryTerms.count
+                    Label("Dictionary & Snippets (\(count))…", systemImage: "book.closed")
+                }
+                .controlSize(.small)
+                Spacer()
+            }
+
+            Text("Hold \(controller.hotkeyChoice.shortHint) · Esc to cancel")
+                .font(.system(size: 10.5))
+                .foregroundStyle(.tertiary)
         }
     }
 

@@ -36,7 +36,7 @@
 
 Zero Homebrew, zero Python, zero Xcode, and zero compiling required.
 
-1. Download **`Sotto-v0.3.0-arm64.dmg`** from [**GitHub Releases**](https://github.com/sunstick/sotto/releases/latest).
+1. Download **`Sotto-v0.3.1-arm64.dmg`** from [**GitHub Releases**](https://github.com/sunstick/sotto/releases/latest).
 2. Open the `.dmg` and drag **Sotto** into **Applications**.
 3. **First launch** (Sotto is an open-source indie app without a paid Apple notarization certificate, so macOS Gatekeeper blocks downloaded unsigned apps until cleared once):
    ```bash
@@ -45,11 +45,9 @@ Zero Homebrew, zero Python, zero Xcode, and zero compiling required.
    ```
 4. Click the **`waveform`** icon in the top macOS menu bar:
    - Click **Grant** to allow **Microphone** access.
+   - Click **Grant Accessibility** for single-key hold-to-talk + automatic paste (on a personal Mac), **or** click **Use Clipboard Mode** (on a corporate / MDM Mac where Accessibility is locked — automatically switches to zero-permission **`⌥ + Space`** hold-to-talk + ready chime + `⌘V`).
    - Click **Start & Warm** — on first run, Sotto automatically downloads ~3 GB of local 4-bit models once into `~/.cache/huggingface/hub`.
-   - Once the status dot turns green, press **`⌥ + Space`** anywhere to dictate!
-
-> **Corporate / MDM Mac with Accessibility locked?**  
-> **Accessibility is completely optional.** Without Accessibility, Sotto automatically uses a zero-permission global hotkey (**`⌥ + Space`** or **`⌃ + Space`**) — hold to talk or quick-tap to lock hands-free (auto-finishes after 1.6s of silence) — plays a subtle chime when ready, and copies the clean text to your clipboard so you just press **`⌘V`**. On a personal Mac where you can enable Accessibility, Sotto also unlocks single-key **Right Option (`⌥`)** hold-to-talk and automatic paste.
+   - Once the status dot turns green, hold your hotkey anywhere to dictate!
 
 <details>
 <summary>Option 2 · Build from Source (For Developers &amp; CLI Users)</summary>
@@ -87,15 +85,16 @@ bash macos/scripts/build_dmg.sh 0.3.0
 
 ## How to Use
 
-| Action | No Accessibility (Corporate Mac) | With Accessibility (Personal Mac) | What happens |
+| Action | Personal Mac (With Accessibility) | Corporate Mac (Clipboard Mode, No AX) | What happens |
 | :--- | :--- | :--- | :--- |
-| **Dictate** | Hold or tap **`⌥ + Space`** (or **`⌃ + Space`**) | Hold **Right Option (`⌥`)** | Live preview appears at bottom of screen; release (or tap again if locked) → auto-copy (`⌘V`) or auto-paste |
-| **Voice Command** | Copy text (`⌘C`), hold/tap **`⌥ + ⇧ + Space`** | Select text, hold **`⌥ + ⇧`** | Speak an edit/translation instruction → replaces selection or updates clipboard |
-| **Cancel** | Press **`Esc`** while recording | Press **`Esc`** while holding | Aborts recording immediately |
+| **Dictate** | Hold **Right Option (`⌥`)** | Hold **`⌥ + Space`** (or **`⌃ + Space`**) | Live preview appears at bottom of screen; release → auto-paste or auto-copy (`⌘V`) |
+| **Voice Command** | Select text, hold **`⌥ + ⇧`** | Copy text (`⌘C`), hold **`⌥ + ⇧ + Space`** | Speak an edit/translation instruction → replaces selection or updates clipboard |
+| **Cancel** | Press **`Esc`** while holding | Press **`Esc`** while holding | Aborts recording immediately |
 
 ### Menu Bar Controls
 Click the **`waveform`** icon in the menu bar to:
-- **Change hotkey**: **`Option + Space` / `Control + Space`** (zero Accessibility needed; supports both hold-to-talk and quick-tap hands-free lock!), or single-modifier **Right Option (`⌥`) / `Fn` / Right Command (`⌘`)** (requires Accessibility)
+- **Change hotkey**: single-modifier **Right Option (`⌥`) / `Fn` / Right Command (`⌘`)** (with Accessibility), or zero-permission **`Option + Space` / `Control + Space`** (works on locked-down corporate Macs)
+- **Manage Dictionary & Snippets**: click **`Dictionary & Snippets…`** to add familiar names, technical jargon, or replacement snippets directly from the native app window (takes effect immediately)
 - **Switch mode**: **Clean (LLM)** for smart cleanup, or **Raw (Fast)** for instant ~250 ms transcription
 - **Pick tone style**: **Auto (by App)** automatically adapts to what you're using:
   - Slack, Lark, Messages, WeChat, Discord → `chat`
@@ -109,7 +108,9 @@ Click the **`waveform`** icon in the menu bar to:
 
 ## Customize Dictionary & Snippets
 
-Teach Sotto your names, technical terms, and recurring phrases (stored locally in `~/.sotto/sotto.db`):
+Click **`Dictionary & Snippets…`** in the Sotto menu bar to add names, acronyms, technical jargon (supports comma-separated bulk input), or voice replacement snippets (e.g. `"my email" → "you@example.com"`). Changes take effect immediately with no restart.
+
+If you prefer the CLI (stored in the same local `~/.sotto/sotto.db`):
 
 ```bash
 source .venv/bin/activate   # or just `sotto` if linked to ~/.local/bin

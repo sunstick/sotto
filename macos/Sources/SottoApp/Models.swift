@@ -94,10 +94,30 @@ enum HotkeyChoice: String, CaseIterable, Identifiable {
 
 enum HUDPhase: Equatable {
     case hidden
-    case recording(isCommand: Bool, style: String, locked: Bool)
+    case recording(isCommand: Bool, style: String)
     case finalizing(isCommand: Bool)
     case done(summary: String)
     case error(message: String)
+}
+
+struct DictionaryEntry: Decodable, Identifiable, Equatable {
+    let term: String
+    let note: String
+    var id: String { term }
+}
+
+struct DictionaryResponse: Decodable {
+    let terms: [DictionaryEntry]
+}
+
+struct SnippetEntry: Decodable, Identifiable, Equatable {
+    let trigger: String
+    let expansion: String
+    var id: String { trigger }
+}
+
+struct SnippetsResponse: Decodable {
+    let snippets: [SnippetEntry]
 }
 
 // MARK: - sottod API payloads

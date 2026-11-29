@@ -27,9 +27,6 @@ final class AppController: ObservableObject {
     @Published var soundCueEnabled: Bool = true {
         didSet { UserDefaults.standard.set(soundCueEnabled, forKey: "sotto.soundCue") }
     }
-    @Published var autoStopOnSilence: Bool = true {
-        didSet { UserDefaults.standard.set(autoStopOnSilence, forKey: "sotto.autoStopSilence") }
-    }
     @Published var preferClipboardMode: Bool = false {
         didSet { UserDefaults.standard.set(preferClipboardMode, forKey: "sotto.preferClipboardMode") }
     }
@@ -43,6 +40,8 @@ final class AppController: ObservableObject {
     @Published var isStartingDaemon: Bool = false
     @Published var daemonStatus: DaemonStatusResponse?
     @Published var recentHistory: [HistoryItem] = []
+    @Published var dictionaryTerms: [DictionaryEntry] = []
+    @Published var snippetsList: [SnippetEntry] = []
     @Published var hasMicPermission: Bool = false
     @Published var hasAccessibilityPermission: Bool = false
     @Published var hotkeyActive: Bool = false
@@ -52,6 +51,7 @@ final class AppController: ObservableObject {
     private let audio = AudioCapture()
     private let hotkeyManager = HotkeyManager()
     private lazy var hud = FloatingHUDWindowController(controller: self)
+    private lazy var dictionaryWindow = DictionaryWindowController(controller: self)
 
     private var activeWS: URLSessionWebSocketTask?
     private var wsReady: Bool = false
@@ -60,13 +60,6 @@ final class AppController: ObservableObject {
     private var activeStyle: String = "default"
     private var activeSelectedText: String = ""
     private var isRecording = false
-    private var isHandsFreeLocked = false
-    private var speechDetectedInSession = false
-    private var lastSpeechAt: TimeInterval = 0
-    private var sessionStartedAt: TimeInterval = 0
-    private let silenceAutoStopSeconds: TimeInterval = 1.6
-    private let speechLevelThreshold: Float = 0.06
-    private var silenceTimer: Timer?
     private var hideToastTask: Task<Void, Never>?
     private var pollTimer: Timer?
 
@@ -111,28 +104,12 @@ final class AppController: ObservableObject {
         if UserDefaults.standard.object(forKey: "sotto.soundCue") != nil {
             soundCueEnabled = UserDefaults.standard.bool(forKey: "sotto.soundCue")
         }
-        if UserDefaults.standard.object(forKey: "sotto.autoStopSilence") != nil {
-            autoStopOnSilence = UserDefaults.standard.bool(forKey: "sotto.autoStopSilence")
-        }
     }
 
     private func wireCallbacks() {
         hotkeyManager.onPressStart = { [weak self] isCommand in
             Task { @MainActor in
                 await self?.beginDictation(isCommand: isCommand)
-            }
-        }
-        hotkeyManager.onLockHandsFree = { [weak self] in
-            Task { @MainActor in
-                guard let self, self.isRecording else { return }
-                self.isHandsFreeLocked = true
-                self.hudPhase = .recording(
-                    isCommand: self.activeMode == "command",
-                    style: self.activeStyle,
-                    locked: true
-                )
-                self.hud.reposition()
-                self.startSilenceWatchdog()
             }
         }
         hotkeyManager.onReleaseCommit = { [weak self] in
@@ -148,12 +125,7 @@ final class AppController: ObservableObject {
 
         audio.onAudioLevel = { [weak self] lvl in
             Task { @MainActor in
-                guard let self else { return }
-                self.audioLevel = lvl
-                if self.isRecording && lvl >= self.speechLevelThreshold {
-                    self.speechDetectedInSession = true
-                    self.lastSpeechAt = Date().timeIntervalSinceReferenceDate
-                }
+                self?.audioLevel = lvl
             }
         }
         audio.onPCMChunk = { [weak self] pcm in
@@ -315,14 +287,10 @@ final class AppController: ObservableObject {
         audioLevel = 0
         wsReady = false
         bufferedPCM.removeAll(keepingCapacity: true)
-        isHandsFreeLocked = false
-        speechDetectedInSession = false
-        sessionStartedAt = Date().timeIntervalSinceReferenceDate
-        lastSpeechAt = sessionStartedAt
 
         // Show HUD and start mic capture IMMEDIATELY (0 ms perceived latency!) while WS connects
         isRecording = true
-        hudPhase = .recording(isCommand: effectiveMode == "command", style: resolvedStyle, locked: false)
+        hudPhase = .recording(isCommand: effectiveMode == "command", style: resolvedStyle)
         hud.show()
 
         do {
@@ -350,7 +318,6 @@ final class AppController: ObservableObject {
                   let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
                   (obj["type"] as? String) == "ready"
             else {
-                stopSilenceWatchdog()
                 audio.stop()
                 ws.cancel(with: .goingAway, reason: nil)
                 activeWS = nil
@@ -382,7 +349,6 @@ final class AppController: ObservableObject {
             wsReady = true
             startReceiveLoop(ws: ws)
         } catch {
-            stopSilenceWatchdog()
             audio.stop()
             ws.cancel(with: .goingAway, reason: nil)
             activeWS = nil
@@ -393,32 +359,9 @@ final class AppController: ObservableObject {
         }
     }
 
-    private func startSilenceWatchdog() {
-        stopSilenceWatchdog()
-        guard autoStopOnSilence else { return }
-        silenceTimer = Timer.scheduledTimer(withTimeInterval: 0.2, repeats: true) { [weak self] _ in
-            Task { @MainActor in
-                guard let self, self.isRecording, self.isHandsFreeLocked, self.autoStopOnSilence else { return }
-                let now = Date().timeIntervalSinceReferenceDate
-                // Wait until the user actually starts speaking (or live preview received), then commit after 1.6s of silence
-                let hasSpoken = self.speechDetectedInSession || !self.livePreview.isEmpty
-                if hasSpoken && (now - self.lastSpeechAt) >= self.silenceAutoStopSeconds {
-                    await self.commitDictation()
-                }
-            }
-        }
-    }
-
-    private func stopSilenceWatchdog() {
-        silenceTimer?.invalidate()
-        silenceTimer = nil
-    }
-
     func commitDictation() async {
         guard isRecording else { return }
         isRecording = false
-        isHandsFreeLocked = false
-        stopSilenceWatchdog()
         hotkeyManager.resetSessionState()
         audio.stop()
         hudPhase = .finalizing(isCommand: activeMode == "command")
@@ -468,8 +411,6 @@ final class AppController: ObservableObject {
     func cancelDictation() async {
         guard isRecording || activeWS != nil else { return }
         isRecording = false
-        isHandsFreeLocked = false
-        stopSilenceWatchdog()
         hotkeyManager.resetSessionState()
         audio.stop()
         bufferedPCM.removeAll(keepingCapacity: true)
@@ -588,5 +529,49 @@ final class AppController: ObservableObject {
         NSPasteboard.general.clearContents()
         NSPasteboard.general.setString(item.clean_text, forType: .string)
         showDoneToast("Copied from history")
+    }
+
+    // MARK: - Dictionary & Snippets
+
+    func openDictionaryWindow() {
+        dictionaryWindow.show()
+    }
+
+    func refreshVocabulary() async {
+        guard await client.isHealthy() else { return }
+        if let terms = try? await client.fetchDictionary() {
+            dictionaryTerms = terms
+        }
+        if let snips = try? await client.fetchSnippets() {
+            snippetsList = snips
+        }
+    }
+
+    func addDictionaryTerms(_ terms: [String], note: String = "") async {
+        if let updated = try? await client.addDictionaryTerms(terms, note: note) {
+            dictionaryTerms = updated
+            await refreshStatus()
+        }
+    }
+
+    func deleteDictionaryTerm(_ term: String) async {
+        if let updated = try? await client.removeDictionaryTerm(term) {
+            dictionaryTerms = updated
+            await refreshStatus()
+        }
+    }
+
+    func addSnippet(trigger: String, expansion: String) async {
+        if let updated = try? await client.addSnippet(trigger: trigger, expansion: expansion) {
+            snippetsList = updated
+            await refreshStatus()
+        }
+    }
+
+    func deleteSnippet(trigger: String) async {
+        if let updated = try? await client.removeSnippet(trigger: trigger) {
+            snippetsList = updated
+            await refreshStatus()
+        }
     }
 }
