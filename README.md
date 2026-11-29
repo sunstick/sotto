@@ -64,15 +64,60 @@ Full methodology, model comparisons (`Qwen3-ASR-0.6B`, `Qwen3-ASR-1.7B`, `SenseV
 
 ## Installation (Apple Silicon macOS)
 
+### System Requirements
+- **Hardware**: Apple Silicon Mac (`M1` / `M2` / `M3` / `M4`, `arm64`)
+- **OS**: macOS 14 (Sonoma) or newer
+- **RAM**: **16 GB+** recommended for the default 4B cleanup profile (~3.35 GB active unified memory); 8 GB Macs can use `--llm-model mlx-community/Qwen3-1.7B-4bit` (~2.28 GB) or `--mode raw` (~750 MB)
+- **Disk**: ~5 GB free space (builds + default 4-bit models: `Qwen3-ASR-0.6B-4bit` ~0.71 GB + `Qwen3-4B-Instruct-2507-4bit` ~2.28 GB)
+- **Toolchain**: [Homebrew](https://brew.sh/) + Xcode Command Line Tools — **no full Xcode app (~15 GB) required**
+
 ### Prerequisites
-- macOS on Apple Silicon (`arm64`)
-- [Homebrew](https://brew.sh/), [`uv`](https://docs.astral.sh/uv/), and Xcode Command Line Tools (`xcode-select --install`) — **no full Xcode app required**
 
 ```bash
-brew install cmake ninja ffmpeg
+# Install Xcode Command Line Tools if not already installed
+xcode-select --install
+
+# Install build & runtime CLI dependencies
+brew install uv cmake ninja ffmpeg
 ```
 
-### 1. Create virtualenv and install `sotto`
+---
+
+### Option A · One-Command Install (Recommended)
+
+```bash
+git clone https://github.com/sunstick/sotto.git
+cd sotto
+bash scripts/install.sh
+```
+
+What `scripts/install.sh` does automatically:
+1. Creates a Python 3.12 virtualenv (`.venv`) and installs `sotto` + prebuilt `mlx==0.32.5` + `mlx-lm`.
+2. Clones [`sgl-project/sglang-omni`](https://github.com/sgl-project/sglang-omni) next to `sotto` (or reuses `$SGLANG_OMNI_DIR`) and compiles native C++ MLX ASR servers into `.runtime/bin/`.
+3. Initializes `~/.sotto/config.json` with your exact repo paths and downloads + pre-warms the default 4-bit models (~3.0 GB on first run, cached under `~/.cache/huggingface/hub`).
+4. Compiles and signs `Sotto.app` and installs it to `/Applications/Sotto.app`.
+
+> **Optional flags**: `--no-app` (CLI only), `--no-install` (build `macos/dist/Sotto.app` without copying to `/Applications`), `--no-warm` (skip initial model download).  
+> **Slow HuggingFace downloads?** Prefix with `HF_ENDPOINT=https://hf-mirror.com bash scripts/install.sh` (or set `HF_TOKEN`).
+
+Then launch the Menu Bar app (and optionally put `sotto` on your global `PATH`):
+
+```bash
+open /Applications/Sotto.app
+
+# Optional: make `sotto` callable from any terminal without activating .venv
+mkdir -p ~/.local/bin
+ln -sf "$(pwd)/.venv/bin/sotto" ~/.local/bin/sotto
+```
+
+---
+
+### Option B · Step-by-Step Manual Install
+
+<details>
+<summary>Expand manual 4-step instructions</summary>
+
+#### 1. Create virtualenv and install `sotto`
 
 ```bash
 git clone https://github.com/sunstick/sotto.git
@@ -82,9 +127,9 @@ source .venv/bin/activate
 uv pip install -e .
 ```
 
-### 2. Build `sglang-omni` native C++ MLX ASR servers
+#### 2. Build `sglang-omni` native C++ MLX ASR servers
 
-The build script clones `sgl-project/sglang-omni` (or reuses `$SGLANG_OMNI_DIR`) and links `sglang_omni_mlx/native` directly against the prebuilt `mlx==0.32.5` library inside `.venv`:
+Links `sglang_omni_mlx/native` directly against the prebuilt `mlx==0.32.5` wheel in `.venv` (no full Xcode needed):
 
 ```bash
 bash scripts/build_sglang_mlx_asr.sh
@@ -92,27 +137,52 @@ bash scripts/build_sglang_mlx_asr.sh
 
 This produces self-contained binaries (`qwen3_asr_server`, `whisper_server`, `sensevoice_server`, `funasr_server`) alongside `libmlx.dylib` and `mlx.metallib` in `.runtime/bin/`.
 
-### 3. Build & launch the native macOS Menu Bar app (`Sotto.app`)
-
-No full Xcode installation is required — `build_app.sh` compiles with Xcode Command Line Tools (`swift build -c release`) and assembles a signed `Sotto.app` bundle:
+#### 3. Initialize config, download models (~3.0 GB), and verify daemon
 
 ```bash
-# Build macos/dist/Sotto.app (pass --install to also copy to /Applications/Sotto.app)
-bash macos/scripts/build_app.sh --install
+sotto up --warm
+sotto status
+```
 
-# Launch the menu bar app
+#### 4. Build & install the native macOS Menu Bar app (`Sotto.app`)
+
+```bash
+bash macos/scripts/build_app.sh --install
 open /Applications/Sotto.app
 ```
 
-**macOS Permissions (first launch)**:
-- Open the Sotto menu bar icon (`waveform`) and grant **Microphone** + **Accessibility** (needed for global hold-to-talk hotkey, reading selected text in Command Mode, and pasteboard-safe `Cmd+V` auto-paste).
-- **Tip for persistent TCC permissions across rebuilds**: If you rebuild frequently, create a local self-signed Code Signing certificate named `Sotto Dev` in Keychain Access (`Keychain Access → Certificate Assistant → Create a Certificate... → Code Signing`). `build_app.sh` automatically detects and signs with `Sotto Dev` so macOS never invalidates your Microphone/Accessibility grants on rebuild.
+</details>
+
+---
+
+### First-Launch Setup & Permissions (`Sotto.app`)
+
+1. Click the **`waveform`** icon in your macOS menu bar.
+2. If the orange **Permissions Required** banner appears, click **Grant** for:
+   - **Microphone** — required to capture your voice via `AVAudioEngine`.
+   - **Accessibility** — required for global hold-to-talk hotkeys (`CGEventTap`), reading selected text in Command Mode, and pasteboard-safe `Cmd+V` auto-paste.
+3. Click **Start & Warm** if `sottod` isn't already running (~5–6s warm startup; menu bar shows live unified memory usage like `3.35 GB`).
 
 **Default Hotkeys in `Sotto.app`**:
-- **Hold Right Option (`⌥`)** (configurable to `Fn/Globe` or `Right Command`): dictate with live floating preview → release to clean & auto-paste into the focused app.
-- **Hold Right Option + Shift (`⌥ + ⇧`)**: Voice Command Mode — reads your currently selected text (via Accessibility) and replaces it according to your spoken instruction.
+- **Hold Right Option (`⌥`)** (switchable to `Fn/Globe` or `Right Command` in menu bar): speak with live bottom-center floating preview → **release** to clean & auto-paste without clobbering your clipboard.
+- **Hold Right Option + Shift (`⌥ + ⇧`)**: **Voice Command Mode** — reads your selected text (via Accessibility) and replaces it according to your spoken instruction.
 - **Press `Esc` while holding**: cancel immediately without pasting.
 - **Auto Style by Frontmost App**: Slack/Lark/Messages/WeChat → `chat`; Mail/Outlook → `email`; Cursor/VS Code/Terminal/Ghostty/iTerm2 → `code`.
+
+> **Tip for developers (keep TCC permissions across rebuilds)**: By default `build_app.sh` ad-hoc signs `Sotto.app`, so macOS may ask to re-toggle Accessibility after rebuilding. To keep permissions permanently across rebuilds, create a local self-signed **Code Signing** certificate named `Sotto Dev` in **Keychain Access → Certificate Assistant → Create a Certificate…** — `build_app.sh` automatically detects and signs with `Sotto Dev`.
+
+---
+
+### Troubleshooting & Cleanup
+
+- **CLI `sotto rec` gets silence or no mic permission**: On macOS, CLI tools inherit Microphone permission from the *host app* (Terminal, Ghostty, iTerm2, Cursor, etc.). Running inside `tmux` can also bind permission to the wrong host process. Prefer `Sotto.app` (which owns its own bundle ID & `NSMicrophoneUsageDescription`), or grant Microphone access to your terminal app in **System Settings → Privacy & Security → Microphone**.
+- **`Sotto.app` says it cannot locate `.venv/bin/python`**: Run `sotto up --warm` once from your cloned repo so `~/.sotto/config.json` records the repo path, or launch with `SOTTO_PYTHON=/path/to/sotto/.venv/bin/python open /Applications/Sotto.app`.
+- **Reclaim build disk space (~400 MB)**: Once built, `.runtime/bin/` is self-contained, so you can safely delete CMake/Swift build intermediates: `rm -rf .build macos/.build`.
+- **Clean uninstall**:
+  ```bash
+  sotto down
+  rm -rf /Applications/Sotto.app ~/.sotto
+  ```
 
 ---
 
