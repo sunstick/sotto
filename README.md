@@ -1,6 +1,12 @@
-# Sotto
+<p align="center">
+  <img src="assets/logo.png" width="128" height="128" alt="Sotto logo" />
+</p>
 
-**100% local Wispr Flow for Apple Silicon** — powered by [`sglang-omni`](https://github.com/sgl-project/sglang-omni)'s native C++ MLX ASR runtime (`sglang_omni_mlx/native`) and a persistent KV-prefix-cached MLX Stage-2 LLM cleanup worker.
+<h1 align="center">Sotto</h1>
+
+<p align="center">
+  <strong>100% local Wispr Flow for Apple Silicon</strong> — powered by <a href="https://github.com/sgl-project/sglang-omni"><code>sglang-omni</code></a> native C++ MLX ASR and a persistent KV-prefix-cached MLX Stage-2 LLM worker.
+</p>
 
 > *Sotto voce* — private, zero-cloud voice dictation with live streaming preview, filler-word removal, self-correction resolution, bilingual (ZH/EN) code-switching, and a personal dictionary.
 

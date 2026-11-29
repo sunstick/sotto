@@ -37,6 +37,9 @@ rm -rf "$APP_BUNDLE"
 mkdir -p "$APP_BUNDLE/Contents/MacOS" "$APP_BUNDLE/Contents/Resources"
 cp -f "$BIN_PATH" "$APP_BUNDLE/Contents/MacOS/Sotto"
 cp -f "$MACOS_DIR/Info.plist" "$APP_BUNDLE/Contents/Info.plist"
+if [[ -f "$MACOS_DIR/Resources/AppIcon.icns" ]]; then
+  cp -f "$MACOS_DIR/Resources/AppIcon.icns" "$APP_BUNDLE/Contents/Resources/AppIcon.icns"
+fi
 printf 'APPL????' > "$APP_BUNDLE/Contents/PkgInfo"
 
 SIGN_ID="${SOTTO_SIGN_IDENTITY:-}"
