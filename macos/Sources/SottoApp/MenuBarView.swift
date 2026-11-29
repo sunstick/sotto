@@ -11,7 +11,11 @@ struct MenuBarView: View {
                 microphoneBanner
             }
             if !controller.hasAccessibilityPermission {
-                clipboardModeNotice
+                if controller.preferClipboardMode {
+                    clipboardModeNotice
+                } else {
+                    accessibilityPromptBanner
+                }
             }
             daemonControlsSection
             Divider()
@@ -79,30 +83,74 @@ struct MenuBarView: View {
         .background(Color.orange.opacity(0.12), in: RoundedRectangle(cornerRadius: 8))
     }
 
+    private var accessibilityPromptBanner: some View {
+        VStack(alignment: .leading, spacing: 7) {
+            HStack(spacing: 6) {
+                Image(systemName: "hand.raised.fill")
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(.orange)
+                Text("Accessibility Needed for Auto-Paste")
+                    .font(.system(size: 11.5, weight: .semibold))
+                    .foregroundStyle(.orange)
+            }
+            Text("Grant Accessibility for single-key hold-to-talk & auto-paste, or switch to Clipboard Mode if restricted (e.g. corporate Mac).")
+                .font(.system(size: 11))
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+            HStack(spacing: 8) {
+                Button("Grant Accessibility") {
+                    controller.requestAccessibilityPermission()
+                }
+                .buttonStyle(.borderedProminent)
+                .controlSize(.small)
+
+                Button("Use Clipboard Mode") {
+                    controller.switchToClipboardMode()
+                }
+                .controlSize(.small)
+            }
+        }
+        .padding(9)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(Color.orange.opacity(0.12), in: RoundedRectangle(cornerRadius: 8))
+    }
+
     private var clipboardModeNotice: some View {
-        VStack(alignment: .leading, spacing: 4) {
+        VStack(alignment: .leading, spacing: 5) {
             HStack(spacing: 6) {
                 Image(systemName: "doc.on.clipboard")
                     .font(.system(size: 11))
                     .foregroundStyle(.cyan)
-                Text("Clipboard Mode (No Accessibility needed)")
+                Text("Clipboard Mode (No Accessibility)")
                     .font(.system(size: 11, weight: .semibold))
-                Spacer()
-                Button("Auto-Paste…") { controller.requestAccessibilityPermission() }
-                    .font(.system(size: 10.5))
-                    .buttonStyle(.link)
+                Spacer(minLength: 4)
+                Button("Enable Auto-Paste") {
+                    controller.requestAccessibilityPermission()
+                }
+                .font(.system(size: 10.5))
+                .buttonStyle(.link)
             }
             if controller.hotkeyChoice.requiresAccessibility {
-                Text("Selected hotkey needs Accessibility — switch to Option+Space below.")
-                    .font(.system(size: 10.5))
-                    .foregroundStyle(.orange)
+                HStack(spacing: 6) {
+                    Text("Current hotkey needs Accessibility.")
+                        .font(.system(size: 10.5))
+                        .foregroundStyle(.orange)
+                        .fixedSize(horizontal: false, vertical: true)
+                    Spacer(minLength: 4)
+                    Button("Use ⌥␣") {
+                        controller.hotkeyChoice = .optionSpace
+                    }
+                    .controlSize(.mini)
+                }
             } else {
-                Text("Hold or tap \(controller.hotkeyChoice.shortHint) → copies clean text, press ⌘V.")
+                Text("Hold or tap \(controller.hotkeyChoice.shortHint) → copies clean text, then press ⌘V.")
                     .font(.system(size: 10.5))
                     .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
             }
         }
-        .padding(8)
+        .padding(9)
+        .frame(maxWidth: .infinity, alignment: .leading)
         .background(Color.cyan.opacity(0.08), in: RoundedRectangle(cornerRadius: 8))
     }
 

@@ -137,11 +137,12 @@ class SottoDaemon:
         style: str = "default",
         selected_text: str = "",
     ) -> tuple[str, dict[str, Any]]:
-        if not raw_text.strip():
+        stripped_raw = raw_text.strip()
+        if not stripped_raw:
             return "", {"llm_ms": 0.0, "llm_ttft_ms": 0.0, "prefix_cache_hit": False}
 
-        # Filter silent-audio hotword prompt echo before Stage-2 LLM
-        if raw_text.strip().startswith(("常用词：", "常用词:")):
+        # Filter silent-audio hotword prompt echo or punctuation-only noise before Stage-2 LLM
+        if stripped_raw.startswith(("常用词：", "常用词:")) or not any(ch.isalnum() for ch in stripped_raw):
             return "", {"llm_ms": 0.0, "llm_ttft_ms": 0.0, "prefix_cache_hit": False}
 
         if mode == "raw":

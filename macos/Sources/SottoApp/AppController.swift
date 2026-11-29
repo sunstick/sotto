@@ -30,6 +30,9 @@ final class AppController: ObservableObject {
     @Published var autoStopOnSilence: Bool = true {
         didSet { UserDefaults.standard.set(autoStopOnSilence, forKey: "sotto.autoStopSilence") }
     }
+    @Published var preferClipboardMode: Bool = false {
+        didSet { UserDefaults.standard.set(preferClipboardMode, forKey: "sotto.preferClipboardMode") }
+    }
 
     // Live UI & status state
     @Published var hudPhase: HUDPhase = .hidden
@@ -92,11 +95,15 @@ final class AppController: ObservableObject {
         if let s = UserDefaults.standard.string(forKey: "sotto.style"), let val = StyleOption(rawValue: s) {
             styleChoice = val
         }
+        if UserDefaults.standard.object(forKey: "sotto.preferClipboardMode") != nil {
+            preferClipboardMode = UserDefaults.standard.bool(forKey: "sotto.preferClipboardMode")
+        }
         if let h = UserDefaults.standard.string(forKey: "sotto.hotkey"), let val = HotkeyChoice(rawValue: h) {
             hotkeyChoice = val
         } else {
-            // Auto-select zero-permission hotkey when Accessibility is not available (e.g. corporate MDM Mac)
-            hotkeyChoice = hasAccessibilityPermission ? .rightOption : .optionSpace
+            // Default to Right Option (best experience with Accessibility); if user explicitly chose
+            // Clipboard Mode, use zero-permission Option+Space.
+            hotkeyChoice = preferClipboardMode ? .optionSpace : .rightOption
         }
         if UserDefaults.standard.object(forKey: "sotto.pipeline") != nil {
             clausePipelineEnabled = UserDefaults.standard.bool(forKey: "sotto.pipeline")
@@ -192,12 +199,20 @@ final class AppController: ObservableObject {
     }
 
     func requestAccessibilityPermission() {
+        preferClipboardMode = false
         let granted = ContextAndPaste.accessibilityAuthorized(prompt: true)
         hasAccessibilityPermission = granted
         if granted {
             hotkeyActive = hotkeyManager.start()
         } else {
             ContextAndPaste.openPrivacySettings(pane: "Privacy_Accessibility")
+        }
+    }
+
+    func switchToClipboardMode() {
+        preferClipboardMode = true
+        if hotkeyChoice.requiresAccessibility {
+            hotkeyChoice = .optionSpace
         }
     }
 

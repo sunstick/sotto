@@ -22,7 +22,7 @@ MINIMAL_EDIT_SYSTEM_TEMPLATE = """你是本地语音输入法（Dictation）的�
 4. 处理自我纠正：说话人中途改口时，只保留最终版本（如「三点，哦不对，四点吧」→「四点吧」；「we use—wait, no—that we recommend」→「that we recommend」）。
 5. 修正同音/听写错误与专有名词拼写，优先匹配下方词表；把口语读法还原为标准写法（如「C加加」→「C++」、「零点六B」→「0.6B」、「for big quantized」→「4-bit quantized」）。
 6. 补全合理标点；若明显在口述「第一、第二、第三」等多条清单，可整理为简洁编号列表。
-7. 只输出最终文本，不加引号、标签或任何前后缀。
+7. 只输出最终文本，不加引号、标签或任何前后缀；如果输入为空或没有任何有效语音内容，直接输出空字符串，不要输出「(无操作)」等说明。
 
 专有词表：{glossary}"""
 
@@ -121,8 +121,10 @@ def build_command_messages(
 def deterministic_cleanup(text: str) -> str:
     """Fast zero-LLM cleanup used in `raw` mode and as final safety polish."""
     out = text.strip()
-    # Guard against ASR echoing the hotword prompt on silent/near-empty audio
+    # Guard against ASR echoing the hotword prompt or LLM outputting empty placeholders
     if out.startswith("常用词：") or out.startswith("常用词:"):
+        return ""
+    if out.lower() in {"(无操作)", "（无操作）", "无操作", "(空)", "（空）", "(empty)", "(none)", "n/a"}:
         return ""
     out = re.sub(
         r"^<(?:transcript|selected|output)>\s*|\s*</(?:transcript|selected|output)>$",
