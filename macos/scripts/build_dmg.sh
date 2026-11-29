@@ -15,7 +15,9 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 MACOS_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
 PROJECT_ROOT="$(cd "$MACOS_DIR/.." && pwd)"
-VERSION="${1:-0.3.0}"
+DEFAULT_VERSION="$(defaults read "$MACOS_DIR/Info.plist" CFBundleShortVersionString 2>/dev/null || echo 0.3.1)"
+VERSION="${1:-$DEFAULT_VERSION}"
+DEPLOYMENT_TARGET="${MACOSX_DEPLOYMENT_TARGET:-14.0}"
 
 DIST_DIR="$MACOS_DIR/dist"
 STAGE_DIR="$(mktemp -d)"
@@ -27,11 +29,28 @@ ASR_SRC="$PROJECT_ROOT/.runtime/bin/qwen3_asr_server"
 
 test "$(uname -m)" = "arm64" || { echo "Apple Silicon (arm64) required" >&2; exit 1; }
 command -v uv >/dev/null || { echo "uv is required to fetch relocatable Python 3.12" >&2; exit 1; }
+
+# Trust macOS System Keychain CAs so builds work behind corporate/MDM TLS proxies.
+if uv venv --help 2>&1 | grep -q -- '--system-certs'; then
+  export UV_SYSTEM_CERTS="${UV_SYSTEM_CERTS:-true}"
+else
+  export UV_NATIVE_TLS="${UV_NATIVE_TLS:-true}"
+fi
+
+if [[ ! -x "$ASR_SRC" ]]; then
+  echo "==> [0/6] Building native qwen3_asr_server (MACOSX_DEPLOYMENT_TARGET=$DEPLOYMENT_TARGET)..."
+  uv venv -p 3.12 --allow-existing "$PROJECT_ROOT/.venv"
+  MACOSX_DEPLOYMENT_TARGET="$DEPLOYMENT_TARGET" uv pip install \
+    --python "$PROJECT_ROOT/.venv/bin/python" \
+    --python-platform aarch64-apple-darwin \
+    -e "$PROJECT_ROOT"
+  MACOSX_DEPLOYMENT_TARGET="$DEPLOYMENT_TARGET" bash "$PROJECT_ROOT/scripts/build_sglang_mlx_asr.sh"
+fi
 test -x "$ASR_SRC" || { echo "Missing $ASR_SRC. Run bash scripts/build_sglang_mlx_asr.sh first." >&2; exit 1; }
 
 echo "==> [1/6] Building Sotto Swift executable (Release, arm64)..."
 cd "$MACOS_DIR"
-swift build -c release --arch arm64
+MACOSX_DEPLOYMENT_TARGET="$DEPLOYMENT_TARGET" swift build -c release --arch arm64
 BIN_PATH="$MACOS_DIR/.build/arm64-apple-macosx/release/Sotto"
 if [[ ! -x "$BIN_PATH" ]]; then
   BIN_PATH="$(swift build -c release --arch arm64 --show-bin-path)/Sotto"
@@ -66,8 +85,22 @@ rm -rf \
   "$APP_PY_ROOT/include"
 
 # Install sotto and runtime dependencies directly into embedded Python (non-editable, relocatable!)
+# Pin MACOSX_DEPLOYMENT_TARGET + --python-platform aarch64-apple-darwin so packaging on newer macOS
+# (e.g. macOS 27) still embeds macosx_14_0_arm64 MLX/Metal wheels compatible with macOS 14/15/26+.
 rm -f "$APP_PY_ROOT/lib/python3.12/EXTERNALLY-MANAGED"
-PYTHONHOME="$APP_PY_ROOT" uv pip install --system --break-system-packages --python "$APP_PY_ROOT/bin/python3" --no-cache "$PROJECT_ROOT"
+MACOSX_DEPLOYMENT_TARGET="$DEPLOYMENT_TARGET" PYTHONHOME="$APP_PY_ROOT" uv pip install \
+  --system \
+  --break-system-packages \
+  --python "$APP_PY_ROOT/bin/python3" \
+  --python-platform aarch64-apple-darwin \
+  --no-cache \
+  "$PROJECT_ROOT"
+
+if grep -Eq "Tag: .*macosx_(2[6-9]|[3-9][0-9])_" "$APP_PY_ROOT"/lib/python3.12/site-packages/mlx*.dist-info/WHEEL; then
+  echo "Error: Embedded MLX wheel targets macOS 26+ only; expected macosx_${DEPLOYMENT_TARGET%%.*}_0_arm64." >&2
+  cat "$APP_PY_ROOT"/lib/python3.12/site-packages/mlx*.dist-info/WHEEL >&2
+  exit 1
+fi
 
 # Remove dev/build/cache clutter from site-packages to keep DMG compact
 find "$APP_PY_ROOT" -type d -name "__pycache__" -prune -exec rm -rf {} +

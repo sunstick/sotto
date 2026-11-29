@@ -9,7 +9,7 @@ WORK="${SOTTO_BUILD_DIR:-$PROJECT_ROOT/.build}"
 VENV_DIR="${SOTTO_VENV_DIR:-$PROJECT_ROOT/.venv}"
 SGLANG_OMNI_DIR="${SGLANG_OMNI_DIR:-$(dirname "$PROJECT_ROOT")/sglang-omni}"
 NATIVE_DIR="$SGLANG_OMNI_DIR/sglang_omni_mlx/native"
-DEPLOYMENT_TARGET="${MACOSX_DEPLOYMENT_TARGET:-15.0}"
+DEPLOYMENT_TARGET="${MACOSX_DEPLOYMENT_TARGET:-14.0}"
 
 test "$(uname -m)" = "arm64" || { echo "Apple Silicon (arm64) is required." >&2; exit 1; }
 command -v cmake >/dev/null || { echo "cmake is required (brew install cmake ninja)" >&2; exit 1; }
@@ -25,7 +25,7 @@ if [[ ! -x "$VENV_DIR/bin/python" ]]; then
   exit 1
 fi
 
-MLX_PKG="$("$VENV_DIR/bin/python" -c 'import mlx, pathlib; print(pathlib.Path(mlx.__file__).parent)')"
+MLX_PKG="$("$VENV_DIR/bin/python" -c 'import mlx.core, pathlib; print(pathlib.Path(mlx.core.__file__).parent)')"
 MLX_DIR="$MLX_PKG/share/cmake/MLX"
 if [[ ! -f "$MLX_DIR/MLXConfig.cmake" ]]; then
   echo "MLXConfig.cmake not found under $MLX_DIR. Ensure mlx==0.32.5 is installed." >&2

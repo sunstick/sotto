@@ -50,11 +50,24 @@ fi
 
 echo "==> [1/4] Creating Python 3.12 virtualenv and installing sotto..."
 cd "$PROJECT_ROOT"
+DEPLOYMENT_TARGET="${MACOSX_DEPLOYMENT_TARGET:-14.0}"
+if uv venv --help 2>&1 | grep -q -- '--system-certs'; then
+  export UV_SYSTEM_CERTS="${UV_SYSTEM_CERTS:-true}"
+else
+  export UV_NATIVE_TLS="${UV_NATIVE_TLS:-true}"
+fi
 uv venv -p 3.12 --allow-existing "$PROJECT_ROOT/.venv"
-VIRTUAL_ENV="$PROJECT_ROOT/.venv" uv pip install -e "$PROJECT_ROOT"
+MACOSX_DEPLOYMENT_TARGET="$DEPLOYMENT_TARGET" uv pip install \
+  --python "$PROJECT_ROOT/.venv/bin/python" \
+  --python-platform aarch64-apple-darwin \
+  -e "$PROJECT_ROOT"
+
+if [[ -x "$PROJECT_ROOT/.venv/bin/sotto" ]]; then
+  "$PROJECT_ROOT/.venv/bin/sotto" down >/dev/null 2>&1 || true
+fi
 
 echo "==> [2/4] Building sglang-omni native C++ MLX ASR servers..."
-bash "$PROJECT_ROOT/scripts/build_sglang_mlx_asr.sh"
+MACOSX_DEPLOYMENT_TARGET="$DEPLOYMENT_TARGET" bash "$PROJECT_ROOT/scripts/build_sglang_mlx_asr.sh"
 
 echo "==> [3/4] Initializing ~/.sotto/config.json..."
 "$PROJECT_ROOT/.venv/bin/python" -c '
@@ -84,7 +97,11 @@ echo "============================================================"
 echo "Sotto installation complete!"
 echo ""
 if [[ "$BUILD_APP" == true && "$INSTALL_APP" == true ]]; then
-  echo "  Launch Menu Bar App:  open /Applications/Sotto.app"
+  if [[ -d "$HOME/Applications/Sotto.app" && ! -w /Applications ]]; then
+    echo "  Launch Menu Bar App:  open \"$HOME/Applications/Sotto.app\""
+  else
+    echo "  Launch Menu Bar App:  open /Applications/Sotto.app"
+  fi
 elif [[ "$BUILD_APP" == true ]]; then
   echo "  Launch Menu Bar App:  open \"$PROJECT_ROOT/macos/dist/Sotto.app\""
 fi

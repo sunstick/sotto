@@ -61,8 +61,20 @@ codesign --verify --deep --strict "$APP_BUNDLE"
 echo "==> Built & verified: $APP_BUNDLE"
 
 if [[ "$INSTALL_TO_APPS" == true ]]; then
-  echo "==> Installing to /Applications/Sotto.app ..."
-  rm -rf /Applications/Sotto.app
-  cp -R "$APP_BUNDLE" /Applications/Sotto.app
-  echo "==> Installed: /Applications/Sotto.app"
+  INSTALL_DIR="${SOTTO_INSTALL_DIR:-}"
+  if [[ -z "$INSTALL_DIR" ]]; then
+    if [[ -w /Applications ]]; then
+      INSTALL_DIR="/Applications"
+    else
+      INSTALL_DIR="$HOME/Applications"
+      mkdir -p "$INSTALL_DIR"
+      echo "==> /Applications is not writable without admin privileges; installing to $INSTALL_DIR ..."
+    fi
+  else
+    mkdir -p "$INSTALL_DIR"
+  fi
+  echo "==> Installing to $INSTALL_DIR/Sotto.app ..."
+  rm -rf "$INSTALL_DIR/Sotto.app"
+  cp -R "$APP_BUNDLE" "$INSTALL_DIR/Sotto.app"
+  echo "==> Installed: $INSTALL_DIR/Sotto.app"
 fi
