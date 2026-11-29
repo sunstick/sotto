@@ -185,6 +185,7 @@ class SottoDaemon:
                     "pid": os.getpid(),
                     "uptime_s": round(time.time() - self.started_at, 1),
                     "socket": str(SOCKET_PATH),
+                    "http_url": f"http://{self.cfg.http_host}:{self.cfg.http_port}" if self.cfg.http_port > 0 else None,
                     "memory": daemon_mem,
                 },
                 "asr": asr_st,
@@ -235,6 +236,13 @@ class SottoDaemon:
     async def handle_shutdown(self, _req: web.Request) -> web.Response:
         self.stop_event.set()
         return web.json_response({"status": "shutting_down"})
+
+    async def handle_history(self, req: web.Request) -> web.Response:
+        try:
+            limit = max(1, min(100, int(req.query.get("limit", "15"))))
+        except ValueError:
+            limit = 15
+        return web.json_response({"items": self.store.recent_history(limit=limit)})
 
     async def handle_dictate_file(self, req: web.Request) -> web.Response:
         body = await req.json()
@@ -538,6 +546,7 @@ class SottoDaemon:
         app = web.Application()
         app.router.add_get("/v1/health", self.handle_health)
         app.router.add_get("/v1/status", self.handle_status)
+        app.router.add_get("/v1/history", self.handle_history)
         app.router.add_post("/v1/warmup", self.handle_warmup)
         app.router.add_post("/v1/unload", self.handle_unload)
         app.router.add_post("/v1/shutdown", self.handle_shutdown)
@@ -547,8 +556,12 @@ class SottoDaemon:
 
         runner = web.AppRunner(app, access_log=None)
         await runner.setup()
-        site = web.UnixSite(runner, str(SOCKET_PATH))
-        await site.start()
+        unix_site = web.UnixSite(runner, str(SOCKET_PATH))
+        await unix_site.start()
+        if self.cfg.http_port > 0:
+            tcp_site = web.TCPSite(runner, self.cfg.http_host, self.cfg.http_port)
+            await tcp_site.start()
+            log.info("sottod loopback HTTP/WS on http://%s:%d", self.cfg.http_host, self.cfg.http_port)
         PID_PATH.write_text(str(os.getpid()), encoding="utf-8")
         log.info("sottod listening on %s (pid=%d)", SOCKET_PATH, os.getpid())
 

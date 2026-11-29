@@ -35,6 +35,10 @@ class SottoConfig:
     llm_idle_unload_s: int = 600   # 10 min
     asr_idle_unload_s: int = 1200  # 20 min
 
+    # Local loopback HTTP/WS bridge for native Sotto.app (0 disables TCP; Unix socket always enabled)
+    http_host: str = "127.0.0.1"
+    http_port: int = 18765
+
     # Defaults
     default_mode: str = "clean"    # raw | clean
     sample_rate: int = 16000

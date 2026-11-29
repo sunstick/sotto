@@ -1,0 +1,295 @@
+import AppKit
+import SwiftUI
+
+struct MenuBarView: View {
+    @ObservedObject var controller: AppController
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            headerSection
+            if !controller.hasMicPermission || !controller.hasAccessibilityPermission {
+                permissionsBanner
+            }
+            daemonControlsSection
+            Divider()
+            settingsSection
+            if !controller.recentHistory.isEmpty {
+                Divider()
+                historySection
+            }
+            Divider()
+            footerSection
+        }
+        .padding(14)
+        .frame(width: 330)
+    }
+
+    // MARK: - Header
+
+    private var headerSection: some View {
+        HStack {
+            HStack(spacing: 7) {
+                Image(systemName: "waveform")
+                    .font(.system(size: 15, weight: .semibold))
+                    .foregroundStyle(.cyan)
+                Text("Sotto")
+                    .font(.system(size: 15, weight: .bold))
+            }
+            Spacer()
+            if controller.isDaemonOnline, let st = controller.daemonStatus {
+                let gb = st.combined_footprint_mb / 1024.0
+                HStack(spacing: 5) {
+                    Circle().fill(.green).frame(width: 7, height: 7)
+                    Text(String(format: "%.2f GB", gb))
+                        .font(.system(size: 11.5, design: .monospaced))
+                        .foregroundStyle(.secondary)
+                }
+                .padding(.horizontal, 8)
+                .padding(.vertical, 3)
+                .background(.quaternary.opacity(0.6), in: Capsule())
+            } else {
+                HStack(spacing: 5) {
+                    Circle().fill(.orange).frame(width: 7, height: 7)
+                    Text("Offline")
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(.secondary)
+                }
+                .padding(.horizontal, 8)
+                .padding(.vertical, 3)
+                .background(.quaternary.opacity(0.6), in: Capsule())
+            }
+        }
+    }
+
+    // MARK: - Permissions
+
+    private var permissionsBanner: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Text("Permissions Required")
+                .font(.system(size: 11.5, weight: .semibold))
+                .foregroundStyle(.orange)
+
+            if !controller.hasMicPermission {
+                HStack {
+                    Label("Microphone", systemImage: "mic.slash")
+                        .font(.system(size: 11.5))
+                    Spacer()
+                    Button("Grant") { controller.requestMicrophonePermission() }
+                        .controlSize(.small)
+                }
+            }
+            if !controller.hasAccessibilityPermission {
+                HStack {
+                    Label("Accessibility (Hotkey + Auto-Paste)", systemImage: "hand.raised")
+                        .font(.system(size: 11.5))
+                    Spacer()
+                    Button("Grant") { controller.requestAccessibilityPermission() }
+                        .controlSize(.small)
+                }
+            }
+        }
+        .padding(9)
+        .background(Color.orange.opacity(0.12), in: RoundedRectangle(cornerRadius: 8))
+    }
+
+    // MARK: - Daemon Controls
+
+    private var daemonControlsSection: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            if let st = controller.daemonStatus {
+                VStack(alignment: .leading, spacing: 4) {
+                    workerRow(title: "ASR", worker: st.asr)
+                    workerRow(title: "LLM", worker: st.llm)
+                }
+                .font(.system(size: 11.5))
+            }
+
+            HStack(spacing: 8) {
+                if !controller.isDaemonOnline {
+                    Button {
+                        Task { await controller.startAndWarmDaemon() }
+                    } label: {
+                        if controller.isStartingDaemon {
+                            ProgressView().controlSize(.small)
+                        } else {
+                            Label("Start & Warm", systemImage: "play.fill")
+                        }
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.small)
+                    .disabled(controller.isStartingDaemon)
+                } else {
+                    Button {
+                        Task { await controller.toggleManualDictation() }
+                    } label: {
+                        Label(
+                            isRecordingNow ? "Stop & Paste" : "Dictate Now",
+                            systemImage: isRecordingNow ? "stop.circle.fill" : "mic.fill"
+                        )
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.small)
+
+                    Button("Unload LLM") {
+                        Task { await controller.unloadLLM() }
+                    }
+                    .controlSize(.small)
+                    .disabled(controller.daemonStatus?.llm.state != "warm")
+
+                    Button("Stop") {
+                        Task { await controller.stopDaemon() }
+                    }
+                    .controlSize(.small)
+                }
+            }
+
+            if let err = controller.lastError {
+                Text(err)
+                    .font(.system(size: 11))
+                    .foregroundStyle(.red)
+                    .lineLimit(2)
+            }
+        }
+    }
+
+    private var isRecordingNow: Bool {
+        if case .recording = controller.hudPhase { return true }
+        return false
+    }
+
+    private func workerRow(title: String, worker: WorkerStatus) -> some View {
+        HStack {
+            Text(title)
+                .fontWeight(.semibold)
+                .frame(width: 34, alignment: .leading)
+            Text(worker.state == "warm" ? "warm" : "cold")
+                .foregroundStyle(worker.state == "warm" ? .green : .secondary)
+            Text(shortModelName(worker.model))
+                .foregroundStyle(.secondary)
+                .lineLimit(1)
+                .truncationMode(.middle)
+            Spacer()
+            if let fp = worker.memory.footprint_mb {
+                Text(String(format: "%.0f MB", fp))
+                    .font(.system(size: 11, design: .monospaced))
+                    .foregroundStyle(.secondary)
+            }
+        }
+    }
+
+    private func shortModelName(_ repo: String) -> String {
+        repo.split(separator: "/").last.map(String.init) ?? repo
+    }
+
+    // MARK: - Settings
+
+    private var settingsSection: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack {
+                Text("Hotkey")
+                    .font(.system(size: 12))
+                    .foregroundStyle(.secondary)
+                Spacer()
+                Picker("", selection: $controller.hotkeyChoice) {
+                    ForEach(HotkeyChoice.allCases) { h in
+                        Text(h.label).tag(h)
+                    }
+                }
+                .labelsHidden()
+                .frame(width: 175)
+                .controlSize(.small)
+            }
+
+            HStack {
+                Text("Mode")
+                    .font(.system(size: 12))
+                    .foregroundStyle(.secondary)
+                Spacer()
+                Picker("", selection: $controller.mode) {
+                    ForEach(DictationMode.allCases) { m in
+                        Text(m.label).tag(m)
+                    }
+                }
+                .labelsHidden()
+                .frame(width: 175)
+                .controlSize(.small)
+            }
+
+            HStack {
+                Text("Style")
+                    .font(.system(size: 12))
+                    .foregroundStyle(.secondary)
+                Spacer()
+                Picker("", selection: $controller.styleChoice) {
+                    ForEach(StyleOption.allCases) { s in
+                        Text(s.label).tag(s)
+                    }
+                }
+                .labelsHidden()
+                .frame(width: 175)
+                .controlSize(.small)
+            }
+
+            Toggle("Clause-level LLM pipelining", isOn: $controller.clausePipelineEnabled)
+                .font(.system(size: 12))
+                .controlSize(.small)
+
+            Text("Hold \(controller.hotkeyChoice.label) to dictate · +Shift for Command Mode")
+                .font(.system(size: 10.5))
+                .foregroundStyle(.tertiary)
+        }
+    }
+
+    // MARK: - History
+
+    private var historySection: some View {
+        VStack(alignment: .leading, spacing: 5) {
+            Text("Recent (click to copy)")
+                .font(.system(size: 11, weight: .semibold))
+                .foregroundStyle(.secondary)
+
+            ForEach(controller.recentHistory.prefix(4)) { item in
+                Button {
+                    controller.copyHistoryItem(item)
+                } label: {
+                    HStack(alignment: .top, spacing: 6) {
+                        Text(item.clean_text)
+                            .font(.system(size: 11.5))
+                            .foregroundStyle(.primary)
+                            .lineLimit(2)
+                            .multilineTextAlignment(.leading)
+                        Spacer(minLength: 4)
+                        if let e2e = item.timings_ms?["release_e2e_ms"]?.doubleValue ?? item.timings_ms?["e2e_ms"]?.doubleValue {
+                            Text(String(format: "%.1fs", e2e / 1000.0))
+                                .font(.system(size: 10, design: .monospaced))
+                                .foregroundStyle(.tertiary)
+                        }
+                    }
+                    .padding(.vertical, 3)
+                    .padding(.horizontal, 6)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+            }
+        }
+    }
+
+    // MARK: - Footer
+
+    private var footerSection: some View {
+        HStack {
+            Button("Refresh") {
+                controller.refreshPermissions()
+                Task { await controller.refreshStatus() }
+            }
+            .controlSize(.small)
+
+            Spacer()
+
+            Button("Quit Sotto") {
+                NSApplication.shared.terminate(nil)
+            }
+            .controlSize(.small)
+        }
+    }
+}

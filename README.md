@@ -14,15 +14,16 @@
 - **Voice Command Mode, Style Presets & Snippets**: Rewrite selected or clipboard text by speaking an instruction (`sotto cmd --from-clipboard`), switch tones (`--style default | chat | email | code`), and expand custom voice snippets (`sotto snippet`).
 - **Multi-Task LRU KV Prefix Caching**: Stage-2 MLX LLM worker (`sotto.llm_worker`) caches up to 3 static KV prefixes (`clean`, `command`, style presets) via dual-sentinel LCP and resets KV cache in O(1) via `trim_prompt_cache`, cutting TTFT by **~10×** (2,860 ms → 287 ms).
 - **16 GB Unified Memory Friendly**: Runs comfortably alongside Chrome and IDEs (~3.35 GB active with `Qwen3-ASR-0.6B-4bit` + `Qwen3-4B-Instruct-2507-4bit`, ~2.28 GB with `Qwen3-1.7B-4bit`, and auto-unloads idle workers down to ~40 MB).
-- **Decoupled Daemon Architecture**: `sottod` exposes a clean Unix Domain Socket (`~/.sotto/sottod.sock`) HTTP + WebSocket API so today's CLI (`sotto`) and a future native Swift/SwiftUI Menu Bar app share the exact same local inference stack.
+- **Native macOS Menu Bar App (`Sotto.app`)**: Pure SwiftUI + AppKit (`LSUIElement`, zero third-party Swift dependencies, builds with Xcode Command Line Tools alone). Global hold-to-talk hotkey (`Right Option` / `Fn` / `Right Command`), `AVAudioEngine` 16 kHz capture, non-activating floating waveform + live preview HUD (`NSPanel`), auto-style by frontmost app, `+Shift` Voice Command Mode on selected text, and pasteboard-safe `Cmd+V` auto-paste.
+- **Decoupled Daemon Architecture**: `sottod` exposes both a Unix Domain Socket (`~/.sotto/sottod.sock`) and a local-only loopback HTTP/WS bridge (`127.0.0.1:18765`) so the CLI (`sotto`) and `Sotto.app` share the exact same local inference stack.
 
 ---
 
 ## Architecture
 
 ```text
-[sotto CLI  (or future Swift Menu Bar App)]
-          │  Unix Domain Socket (~/.sotto/sottod.sock)
+[Sotto.app (Native SwiftUI Menu Bar)  |  sotto CLI]
+          │  127.0.0.1:18765 (App) / ~/.sotto/sottod.sock (CLI)
           │  HTTP + WS /v1/dictate/stream (16kHz mono PCM16)
           ▼
 [sottod — Local Orchestrator Daemon (~40 MB)]
@@ -85,9 +86,31 @@ bash scripts/build_sglang_mlx_asr.sh
 
 This produces self-contained binaries (`qwen3_asr_server`, `whisper_server`, `sensevoice_server`, `funasr_server`) alongside `libmlx.dylib` and `mlx.metallib` in `.runtime/bin/`.
 
+### 3. Build & launch the native macOS Menu Bar app (`Sotto.app`)
+
+No full Xcode installation is required — `build_app.sh` compiles with Xcode Command Line Tools (`swift build -c release`) and assembles a signed `Sotto.app` bundle:
+
+```bash
+# Build macos/dist/Sotto.app (pass --install to also copy to /Applications/Sotto.app)
+bash macos/scripts/build_app.sh --install
+
+# Launch the menu bar app
+open /Applications/Sotto.app
+```
+
+**macOS Permissions (first launch)**:
+- Open the Sotto menu bar icon (`waveform`) and grant **Microphone** + **Accessibility** (needed for global hold-to-talk hotkey, reading selected text in Command Mode, and pasteboard-safe `Cmd+V` auto-paste).
+- **Tip for persistent TCC permissions across rebuilds**: If you rebuild frequently, create a local self-signed Code Signing certificate named `Sotto Dev` in Keychain Access (`Keychain Access → Certificate Assistant → Create a Certificate... → Code Signing`). `build_app.sh` automatically detects and signs with `Sotto Dev` so macOS never invalidates your Microphone/Accessibility grants on rebuild.
+
+**Default Hotkeys in `Sotto.app`**:
+- **Hold Right Option (`⌥`)** (configurable to `Fn/Globe` or `Right Command`): dictate with live floating preview → release to clean & auto-paste into the focused app.
+- **Hold Right Option + Shift (`⌥ + ⇧`)**: Voice Command Mode — reads your currently selected text (via Accessibility) and replaces it according to your spoken instruction.
+- **Press `Esc` while holding**: cancel immediately without pasting.
+- **Auto Style by Frontmost App**: Slack/Lark/Messages/WeChat → `chat`; Mail/Outlook → `email`; Cursor/VS Code/Terminal/Ghostty/iTerm2 → `code`.
+
 ---
 
-## Quick Start
+## Quick Start (CLI)
 
 ```bash
 source .venv/bin/activate
@@ -161,7 +184,7 @@ python tests/test_e2e_phase2.py
 - [x] **Phase 0**: M2 16 GB empirical benchmarks across `sglang_omni_mlx` ASR servers and local MLX LLMs
 - [x] **Phase 1**: `sottod` daemon, `--supervised` ASR & KV-cached LLM workers, `/v1/realtime` streaming + Final Reuse, SQLite personal dictionary & history, `sotto` CLI
 - [x] **Phase 2**: Clause-level streaming LLM pipelining (2.66× faster 25s dictation), voice Command Mode (`sotto cmd`), tone style presets (`default`/`chat`/`email`/`code`), voice snippets (`sotto snippet`), and multi-task LRU KV prefix cache
-- [ ] **Phase 3**: Native macOS Menu Bar app (`Sotto.app`, Swift + SwiftUI) — global hold-to-talk hotkey (`CGEventTap`), `AVAudioEngine` PCM streaming, non-activating floating waveform HUD (`NSPanel`), and pasteboard-safe text injection
+- [x] **Phase 3**: Native macOS Menu Bar app (`Sotto.app`, Swift + SwiftUI) — global hold-to-talk hotkey (`CGEventTap`), `AVAudioEngine` 16 kHz PCM streaming, non-activating floating waveform + live preview HUD (`NSPanel`), auto-style by frontmost app, `+Shift` Command Mode, and pasteboard-safe `Cmd+V` text injection
 
 ---
 
