@@ -58,8 +58,8 @@ struct FloatingHUDView: View {
             switch controller.hudPhase {
             case .hidden:
                 EmptyView()
-            case .recording(let isCommand, let style):
-                recordingPill(isCommand: isCommand, style: style)
+            case .recording(let isCommand, let style, let locked):
+                recordingPill(isCommand: isCommand, style: style, locked: locked)
             case .finalizing(let isCommand):
                 statusPill(
                     icon: "sparkles",
@@ -86,7 +86,7 @@ struct FloatingHUDView: View {
         .padding(6)
     }
 
-    private func recordingPill(isCommand: Bool, style: String) -> some View {
+    private func recordingPill(isCommand: Bool, style: String, locked: Bool) -> some View {
         VStack(alignment: .leading, spacing: 6) {
             HStack(spacing: 10) {
                 Circle()
@@ -100,6 +100,15 @@ struct FloatingHUDView: View {
                     .font(.system(size: 12, weight: .semibold))
                     .foregroundStyle(.white.opacity(0.92))
 
+                if locked {
+                    Text("LOCKED")
+                        .font(.system(size: 9.5, weight: .bold, design: .monospaced))
+                        .foregroundStyle(.yellow)
+                        .padding(.horizontal, 5)
+                        .padding(.vertical, 2)
+                        .background(Color.yellow.opacity(0.18), in: Capsule())
+                }
+
                 if controller.pipelinedClauses > 0 {
                     Text("⚡\(controller.pipelinedClauses)")
                         .font(.system(size: 11, weight: .medium, design: .monospaced))
@@ -110,7 +119,7 @@ struct FloatingHUDView: View {
                 }
 
                 Spacer(minLength: 8)
-                Text("Esc to cancel")
+                Text(locked ? "Press hotkey to finish · Esc cancel" : "Esc to cancel")
                     .font(.system(size: 10))
                     .foregroundStyle(.white.opacity(0.45))
             }

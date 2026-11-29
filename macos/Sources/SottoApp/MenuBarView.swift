@@ -7,8 +7,11 @@ struct MenuBarView: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
             headerSection
-            if !controller.hasMicPermission || !controller.hasAccessibilityPermission {
-                permissionsBanner
+            if !controller.hasMicPermission {
+                microphoneBanner
+            }
+            if !controller.hasAccessibilityPermission {
+                clipboardModeNotice
             }
             daemonControlsSection
             Divider()
@@ -63,33 +66,44 @@ struct MenuBarView: View {
 
     // MARK: - Permissions
 
-    private var permissionsBanner: some View {
-        VStack(alignment: .leading, spacing: 6) {
-            Text("Permissions Required")
-                .font(.system(size: 11.5, weight: .semibold))
+    private var microphoneBanner: some View {
+        HStack {
+            Label("Microphone permission required", systemImage: "mic.slash")
+                .font(.system(size: 11.5, weight: .medium))
                 .foregroundStyle(.orange)
-
-            if !controller.hasMicPermission {
-                HStack {
-                    Label("Microphone", systemImage: "mic.slash")
-                        .font(.system(size: 11.5))
-                    Spacer()
-                    Button("Grant") { controller.requestMicrophonePermission() }
-                        .controlSize(.small)
-                }
-            }
-            if !controller.hasAccessibilityPermission {
-                HStack {
-                    Label("Accessibility (Hotkey + Auto-Paste)", systemImage: "hand.raised")
-                        .font(.system(size: 11.5))
-                    Spacer()
-                    Button("Grant") { controller.requestAccessibilityPermission() }
-                        .controlSize(.small)
-                }
-            }
+            Spacer()
+            Button("Grant") { controller.requestMicrophonePermission() }
+                .controlSize(.small)
         }
         .padding(9)
         .background(Color.orange.opacity(0.12), in: RoundedRectangle(cornerRadius: 8))
+    }
+
+    private var clipboardModeNotice: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            HStack(spacing: 6) {
+                Image(systemName: "doc.on.clipboard")
+                    .font(.system(size: 11))
+                    .foregroundStyle(.cyan)
+                Text("Clipboard Mode (No Accessibility needed)")
+                    .font(.system(size: 11, weight: .semibold))
+                Spacer()
+                Button("Auto-Paste…") { controller.requestAccessibilityPermission() }
+                    .font(.system(size: 10.5))
+                    .buttonStyle(.link)
+            }
+            if controller.hotkeyChoice.requiresAccessibility {
+                Text("Selected hotkey needs Accessibility — switch to Option+Space below.")
+                    .font(.system(size: 10.5))
+                    .foregroundStyle(.orange)
+            } else {
+                Text("Hold or tap \(controller.hotkeyChoice.shortHint) → copies clean text, press ⌘V.")
+                    .font(.system(size: 10.5))
+                    .foregroundStyle(.secondary)
+            }
+        }
+        .padding(8)
+        .background(Color.cyan.opacity(0.08), in: RoundedRectangle(cornerRadius: 8))
     }
 
     // MARK: - Daemon Controls
@@ -234,9 +248,17 @@ struct MenuBarView: View {
                 .font(.system(size: 12))
                 .controlSize(.small)
 
-            Text("Hold \(controller.hotkeyChoice.label) to dictate · +Shift for Command Mode")
-                .font(.system(size: 10.5))
-                .foregroundStyle(.tertiary)
+            Toggle("Chime when text is ready", isOn: $controller.soundCueEnabled)
+                .font(.system(size: 12))
+                .controlSize(.small)
+
+            Text(
+                controller.hotkeyChoice.requiresAccessibility
+                    ? "Hold \(controller.hotkeyChoice.shortHint)"
+                    : "Hold or tap \(controller.hotkeyChoice.shortHint) · Esc to cancel"
+            )
+            .font(.system(size: 10.5))
+            .foregroundStyle(.tertiary)
         }
     }
 

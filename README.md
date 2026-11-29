@@ -56,17 +56,18 @@ This takes **~3–5 minutes** on first run. It builds the local speech engine, d
 > **In mainland China or on a slow HuggingFace connection?**  
 > Run with a mirror: `HF_ENDPOINT=https://hf-mirror.com bash scripts/install.sh`
 
-### Step 3 · Launch Sotto & grant 2 macOS permissions
+### Step 3 · Launch Sotto & grant permissions
 
 ```bash
 open /Applications/Sotto.app
 ```
 
 1. Click the **`waveform`** icon in the top macOS menu bar.
-2. Click **Grant** on the orange banner to enable:
-   - **Microphone** — lets Sotto hear your voice.
-   - **Accessibility** — lets Sotto listen for your global hold-to-talk key and paste into your active app.
-3. Click **Start & Warm** (takes ~5 seconds). Once the status dot turns green, you're ready to dictate anywhere.
+2. Click **Grant** to allow **Microphone** access.
+3. Click **Start & Warm** (~5 seconds). Once the status dot turns green, you're ready to dictate anywhere!
+
+> **Corporate / MDM Mac with Accessibility locked?**  
+> **Accessibility is completely optional.** Without Accessibility, Sotto automatically uses a zero-permission global hotkey (**`⌥ + Space`** or **`⌃ + Space`**) — hold to talk or quick-tap to lock hands-free — plays a subtle chime when ready, and copies the clean text to your clipboard so you just press **`⌘V`**. On a personal Mac where you can enable Accessibility, Sotto also unlocks single-key **Right Option (`⌥`)** hold-to-talk and automatic paste.
 
 <details>
 <summary>Optional: Put the <code>sotto</code> CLI on your PATH, or install step-by-step manually</summary>
@@ -100,15 +101,15 @@ bash macos/scripts/build_app.sh --install
 
 ## How to Use
 
-| Action | Shortcut | What happens |
-| :--- | :--- | :--- |
-| **Dictate** | Hold **Right Option (`⌥`)** | Live preview appears at the bottom of your screen; release to clean & auto-paste |
-| **Voice Command** | Select text, hold **`⌥ + ⇧`** | Speak an edit/translation instruction; release to replace the selection |
-| **Cancel** | Press **`Esc`** while holding | Aborts recording immediately without pasting |
+| Action | No Accessibility (Corporate Mac) | With Accessibility (Personal Mac) | What happens |
+| :--- | :--- | :--- | :--- |
+| **Dictate** | Hold or tap **`⌥ + Space`** (or **`⌃ + Space`**) | Hold **Right Option (`⌥`)** | Live preview appears at bottom of screen; release (or tap again if locked) → auto-copy (`⌘V`) or auto-paste |
+| **Voice Command** | Copy text (`⌘C`), hold/tap **`⌥ + ⇧ + Space`** | Select text, hold **`⌥ + ⇧`** | Speak an edit/translation instruction → replaces selection or updates clipboard |
+| **Cancel** | Press **`Esc`** while recording | Press **`Esc`** while holding | Aborts recording immediately |
 
 ### Menu Bar Controls
 Click the **`waveform`** icon in the menu bar to:
-- **Change hotkey**: Right Option (`⌥`), `Fn / Globe`, or Right Command (`⌘`)
+- **Change hotkey**: **`Option + Space` / `Control + Space`** (zero Accessibility needed; supports both hold-to-talk and quick-tap hands-free lock!), or single-modifier **Right Option (`⌥`) / `Fn` / Right Command (`⌘`)** (requires Accessibility)
 - **Switch mode**: **Clean (LLM)** for smart cleanup, or **Raw (Fast)** for instant ~250 ms transcription
 - **Pick tone style**: **Auto (by App)** automatically adapts to what you're using:
   - Slack, Lark, Messages, WeChat, Discord → `chat`

@@ -14,14 +14,18 @@ final class AppController: ObservableObject {
     @Published var styleChoice: StyleOption = .auto {
         didSet { UserDefaults.standard.set(styleChoice.rawValue, forKey: "sotto.style") }
     }
-    @Published var hotkeyChoice: HotkeyChoice = .rightOption {
+    @Published var hotkeyChoice: HotkeyChoice = .optionSpace {
         didSet {
             UserDefaults.standard.set(hotkeyChoice.rawValue, forKey: "sotto.hotkey")
             hotkeyManager.hotkey = hotkeyChoice
+            hotkeyActive = hotkeyManager.start()
         }
     }
     @Published var clausePipelineEnabled: Bool = true {
         didSet { UserDefaults.standard.set(clausePipelineEnabled, forKey: "sotto.pipeline") }
+    }
+    @Published var soundCueEnabled: Bool = true {
+        didSet { UserDefaults.standard.set(soundCueEnabled, forKey: "sotto.soundCue") }
     }
 
     // Live UI & status state
@@ -60,12 +64,11 @@ final class AppController: ObservableObject {
     }
 
     init() {
+        refreshPermissions()
         loadSavedSettings()
         wireCallbacks()
-        refreshPermissions()
-        if hasAccessibilityPermission {
-            hotkeyActive = hotkeyManager.start()
-        }
+        hotkeyManager.hotkey = hotkeyChoice
+        hotkeyActive = hotkeyManager.start()
         startPolling()
         Task { await refreshStatus() }
     }
@@ -79,10 +82,15 @@ final class AppController: ObservableObject {
         }
         if let h = UserDefaults.standard.string(forKey: "sotto.hotkey"), let val = HotkeyChoice(rawValue: h) {
             hotkeyChoice = val
-            hotkeyManager.hotkey = val
+        } else {
+            // Auto-select zero-permission hotkey when Accessibility is not available (e.g. corporate MDM Mac)
+            hotkeyChoice = hasAccessibilityPermission ? .rightOption : .optionSpace
         }
         if UserDefaults.standard.object(forKey: "sotto.pipeline") != nil {
             clausePipelineEnabled = UserDefaults.standard.bool(forKey: "sotto.pipeline")
+        }
+        if UserDefaults.standard.object(forKey: "sotto.soundCue") != nil {
+            soundCueEnabled = UserDefaults.standard.bool(forKey: "sotto.soundCue")
         }
     }
 
@@ -90,6 +98,13 @@ final class AppController: ObservableObject {
         hotkeyManager.onPressStart = { [weak self] isCommand in
             Task { @MainActor in
                 await self?.beginDictation(isCommand: isCommand)
+            }
+        }
+        hotkeyManager.onLockHandsFree = { [weak self] in
+            Task { @MainActor in
+                guard let self, case .recording(let isCmd, let style, _) = self.hudPhase else { return }
+                self.hudPhase = .recording(isCommand: isCmd, style: style, locked: true)
+                self.hud.reposition()
             }
         }
         hotkeyManager.onReleaseCommit = { [weak self] in
@@ -129,7 +144,7 @@ final class AppController: ObservableObject {
         hasMicPermission = ContextAndPaste.microphoneAuthorized()
         let axNow = ContextAndPaste.accessibilityAuthorized(prompt: false)
         hasAccessibilityPermission = axNow
-        if axNow && !hotkeyManager.isRunning {
+        if (!hotkeyChoice.requiresAccessibility || axNow) && !hotkeyManager.isRunning {
             hotkeyActive = hotkeyManager.start()
         }
     }
@@ -290,7 +305,7 @@ final class AppController: ObservableObject {
             }
 
             isRecording = true
-            hudPhase = .recording(isCommand: effectiveMode == "command", style: resolvedStyle)
+            hudPhase = .recording(isCommand: effectiveMode == "command", style: resolvedStyle, locked: false)
             hud.show()
 
             try audio.start()
@@ -307,6 +322,7 @@ final class AppController: ObservableObject {
     func commitDictation() async {
         guard isRecording, let ws = activeWS else { return }
         isRecording = false
+        hotkeyManager.resetSessionState()
         audio.stop()
         hudPhase = .finalizing(isCommand: activeMode == "command")
         hud.reposition()
@@ -333,6 +349,7 @@ final class AppController: ObservableObject {
     func cancelDictation() async {
         guard isRecording || activeWS != nil else { return }
         isRecording = false
+        hotkeyManager.resetSessionState()
         audio.stop()
         if let ws = activeWS {
             try? await ws.send(.string(#"{"type":"cancel"}"#))
@@ -373,7 +390,10 @@ final class AppController: ObservableObject {
                         } else {
                             let pasted = ContextAndPaste.pasteText(cleanText)
                             let secStr = String(format: "%.2fs", e2eMs / 1000.0)
-                            let badge = pasted ? "Pasted · \(secStr)" : "Copied · \(secStr)"
+                            let badge = pasted ? "Pasted · \(secStr)" : "Copied · \(secStr) (⌘V)"
+                            if self.soundCueEnabled {
+                                self.playReadyCue()
+                            }
                             self.showDoneToast(badge)
                         }
                         await self.refreshStatus()
@@ -429,6 +449,13 @@ final class AppController: ObservableObject {
             guard !Task.isCancelled else { return }
             self.hudPhase = .hidden
             self.hud.hide()
+        }
+    }
+
+    private func playReadyCue() {
+        if let sound = NSSound(named: NSSound.Name("Tink")) {
+            sound.volume = 0.35
+            sound.play()
         }
     }
 

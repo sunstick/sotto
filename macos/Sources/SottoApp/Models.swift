@@ -1,3 +1,4 @@
+import Carbon.HIToolbox
 import Foundation
 
 enum DictationMode: String, CaseIterable, Identifiable {
@@ -33,32 +34,67 @@ enum StyleOption: String, CaseIterable, Identifiable {
 }
 
 enum HotkeyChoice: String, CaseIterable, Identifiable {
+    case optionSpace
+    case controlSpace
     case rightOption
     case fnKey
     case rightCommand
 
     var id: String { rawValue }
 
+    /// Carbon RegisterEventHotKey combos work with ZERO Accessibility / Input Monitoring permissions.
+    var requiresAccessibility: Bool {
+        switch self {
+        case .optionSpace, .controlSpace:
+            return false
+        case .rightOption, .fnKey, .rightCommand:
+            return true
+        }
+    }
+
     var label: String {
         switch self {
+        case .optionSpace: return "Option + Space (⌥␣ · No AX)"
+        case .controlSpace: return "Control + Space (⌃␣ · No AX)"
         case .rightOption: return "Right Option (⌥)"
         case .fnKey: return "Fn / Globe (🌐)"
         case .rightCommand: return "Right Command (⌘)"
         }
     }
 
+    var shortHint: String {
+        switch self {
+        case .optionSpace: return "⌥ + Space (+⇧ Command)"
+        case .controlSpace: return "⌃ + Space (+⇧ Command)"
+        case .rightOption: return "Right ⌥ (+⇧ Command)"
+        case .fnKey: return "Fn (+⇧ Command)"
+        case .rightCommand: return "Right ⌘ (+⇧ Command)"
+        }
+    }
+
+    /// Virtual key code used by CGEventTap (single-modifier choices).
     var keyCode: Int64 {
         switch self {
+        case .optionSpace, .controlSpace: return Int64(kVK_Space)
         case .rightOption: return 61
         case .fnKey: return 63
         case .rightCommand: return 54
+        }
+    }
+
+    /// Carbon modifier mask used by RegisterEventHotKey (zero-permission combo choices).
+    var carbonModifiers: UInt32 {
+        switch self {
+        case .optionSpace: return UInt32(optionKey)
+        case .controlSpace: return UInt32(controlKey)
+        default: return 0
         }
     }
 }
 
 enum HUDPhase: Equatable {
     case hidden
-    case recording(isCommand: Bool, style: String)
+    case recording(isCommand: Bool, style: String, locked: Bool)
     case finalizing(isCommand: Bool)
     case done(summary: String)
     case error(message: String)
