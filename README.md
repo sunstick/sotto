@@ -9,7 +9,8 @@
 </p>
 
 <p align="center">
-  <a href="#install-in-3-minutes">Install</a> ·
+  <a href="https://github.com/sunstick/sotto/releases/latest"><strong>⬇️ Download Sotto.dmg (Apple Silicon)</strong></a> ·
+  <a href="#install">Install</a> ·
   <a href="#how-to-use">How to Use</a> ·
   <a href="#customize-dictionary--snippets">Dictionary &amp; Snippets</a> ·
   <a href="#troubleshooting">Troubleshooting</a> ·
@@ -27,72 +28,57 @@
 
 ---
 
-## Install in 3 Minutes
+## Install
 
-**Requirements:** Apple Silicon Mac (`M1` / `M2` / `M3` / `M4`) · macOS 14+ · 16 GB RAM recommended (8 GB supported via lightweight mode) · ~5 GB free disk space · **No full Xcode required**.
+**Requirements:** Apple Silicon Mac (`M1` / `M2` / `M3` / `M4`) · macOS 14+ · 16 GB RAM recommended (8 GB supported via lightweight mode) · ~4 GB free disk space.
 
-### Step 1 · Install prerequisites
+### Option 1 · Download Native `.dmg` Installer (Recommended — No Build Required)
 
-Open Terminal and run:
+Zero Homebrew, zero Python, zero Xcode, and zero compiling required.
+
+1. Download **`Sotto-v0.3.0-arm64.dmg`** from [**GitHub Releases**](https://github.com/sunstick/sotto/releases/latest).
+2. Open the `.dmg` and drag **Sotto** into **Applications**.
+3. **First launch** (Sotto is an open-source indie app without a paid Apple notarization certificate, so macOS Gatekeeper blocks downloaded unsigned apps until cleared once):
+   ```bash
+   xattr -cr /Applications/Sotto.app
+   open /Applications/Sotto.app
+   ```
+4. Click the **`waveform`** icon in the top macOS menu bar:
+   - Click **Grant** to allow **Microphone** access.
+   - Click **Start & Warm** — on first run, Sotto automatically downloads ~3 GB of local 4-bit models once into `~/.cache/huggingface/hub`.
+   - Once the status dot turns green, press **`⌥ + Space`** anywhere to dictate!
+
+> **Corporate / MDM Mac with Accessibility locked?**  
+> **Accessibility is completely optional.** Without Accessibility, Sotto automatically uses a zero-permission global hotkey (**`⌥ + Space`** or **`⌃ + Space`**) — hold to talk or quick-tap to lock hands-free (auto-finishes after 1.6s of silence) — plays a subtle chime when ready, and copies the clean text to your clipboard so you just press **`⌘V`**. On a personal Mac where you can enable Accessibility, Sotto also unlocks single-key **Right Option (`⌥`)** hold-to-talk and automatic paste.
+
+<details>
+<summary>Option 2 · Build from Source (For Developers &amp; CLI Users)</summary>
+
+Requires [Homebrew](https://brew.sh) and Xcode Command Line Tools (no full Xcode app needed):
 
 ```bash
-# Install Apple Command Line Tools (skip if already installed)
 xcode-select --install
-
-# Install build tools via Homebrew (https://brew.sh)
 brew install uv cmake ninja ffmpeg
-```
 
-### Step 2 · Download and run the installer
-
-```bash
 git clone https://github.com/sunstick/sotto.git
 cd sotto
 bash scripts/install.sh
 ```
 
-This takes **~3–5 minutes** on first run. It builds the local speech engine, downloads ~3 GB of quantized models once (cached locally), and installs **`/Applications/Sotto.app`**.
-
 > **In mainland China or on a slow HuggingFace connection?**  
-> Run with a mirror: `HF_ENDPOINT=https://hf-mirror.com bash scripts/install.sh`
+> Prefix with a mirror: `HF_ENDPOINT=https://hf-mirror.com bash scripts/install.sh`
 
-### Step 3 · Launch Sotto & grant permissions
-
-```bash
-open /Applications/Sotto.app
-```
-
-1. Click the **`waveform`** icon in the top macOS menu bar.
-2. Click **Grant** to allow **Microphone** access.
-3. Click **Start & Warm** (~5 seconds). Once the status dot turns green, you're ready to dictate anywhere!
-
-> **Corporate / MDM Mac with Accessibility locked?**  
-> **Accessibility is completely optional.** Without Accessibility, Sotto automatically uses a zero-permission global hotkey (**`⌥ + Space`** or **`⌃ + Space`**) — hold to talk or quick-tap to lock hands-free — plays a subtle chime when ready, and copies the clean text to your clipboard so you just press **`⌘V`**. On a personal Mac where you can enable Accessibility, Sotto also unlocks single-key **Right Option (`⌥`)** hold-to-talk and automatic paste.
-
-<details>
-<summary>Optional: Put the <code>sotto</code> CLI on your PATH, or install step-by-step manually</summary>
-
-Make `sotto` usable from any terminal without activating `.venv`:
+To put the `sotto` CLI on your global `PATH` without activating `.venv`:
 
 ```bash
 mkdir -p ~/.local/bin
 ln -sf "$(pwd)/.venv/bin/sotto" ~/.local/bin/sotto
 ```
 
-Or run the 4 installation steps manually instead of `scripts/install.sh`:
+To build a self-contained `.dmg` yourself:
 
 ```bash
-# 1. Python environment
-uv venv -p 3.12 .venv && source .venv/bin/activate && uv pip install -e .
-
-# 2. Build local sglang-omni native C++ MLX speech servers
-bash scripts/build_sglang_mlx_asr.sh
-
-# 3. Download & warm default models (~3 GB)
-sotto up --warm
-
-# 4. Build & install /Applications/Sotto.app
-bash macos/scripts/build_app.sh --install
+bash macos/scripts/build_dmg.sh 0.3.0
 ```
 
 </details>

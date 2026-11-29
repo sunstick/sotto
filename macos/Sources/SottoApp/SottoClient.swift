@@ -10,8 +10,8 @@ final class SottoClient {
         self.baseURL = URL(string: "http://\(host):\(port)")!
         self.wsBaseURL = URL(string: "ws://\(host):\(port)")!
         let cfg = URLSessionConfiguration.ephemeral
-        cfg.timeoutIntervalForRequest = 180
-        cfg.timeoutIntervalForResource = 300
+        cfg.timeoutIntervalForRequest = 1200
+        cfg.timeoutIntervalForResource = 1200
         self.session = URLSession(configuration: cfg)
     }
 
@@ -51,6 +51,7 @@ final class SottoClient {
     func warmup(asr: Bool = true, llm: Bool = true) async throws {
         var req = URLRequest(url: baseURL.appendingPathComponent("v1/warmup"))
         req.httpMethod = "POST"
+        req.timeoutInterval = 1200 // First run downloads ~3 GB of local 4-bit models
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
         req.httpBody = try JSONSerialization.data(withJSONObject: ["asr": asr, "llm": llm])
         let (_, resp) = try await session.data(for: req)
@@ -91,39 +92,61 @@ final class SottoClient {
 
     // MARK: - Daemon Launcher
 
-    /// Locates the Sotto virtualenv Python and spawns `sotto.daemon` in the background.
+    /// Locates the bundled standalone Python inside Sotto.app (first priority) or falls back
+    /// to a local development `.venv/bin/python`, then spawns `sotto.daemon` in the background.
     static func launchDaemonProcess() throws {
         let fm = FileManager.default
         let home = fm.homeDirectoryForCurrentUser
         let sottoHome = home.appendingPathComponent(".sotto")
         try fm.createDirectory(at: sottoHome, withIntermediateDirectories: true)
 
-        var candidates: [String] = []
-        if let envPy = ProcessInfo.processInfo.environment["SOTTO_PYTHON"] {
-            candidates.append(envPy)
-        }
-        // Derive repo root when running from `<repo>/macos/dist/Sotto.app`
-        let bundleURL = Bundle.main.bundleURL
-        let repoFromDist = bundleURL.deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
-        candidates.append(repoFromDist.appendingPathComponent(".venv/bin/python").path)
-        // Standard workspace locations
-        candidates.append(home.appendingPathComponent("workspace/sotto/.venv/bin/python").path)
-        candidates.append(home.appendingPathComponent("projects/sotto/.venv/bin/python").path)
-        // Derive from `~/.sotto/config.json` asr_binary (`<repo>/.runtime/bin/qwen3_asr_server`)
-        let cfgURL = sottoHome.appendingPathComponent("config.json")
-        if let data = try? Data(contentsOf: cfgURL),
-           let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-           let asrBin = obj["asr_binary"] as? String
-        {
-            let repo = URL(fileURLWithPath: asrBin).deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
-            candidates.append(repo.appendingPathComponent(".venv/bin/python").path)
+        var pythonPath: String?
+        var env = ProcessInfo.processInfo.environment
+
+        // 1. Standalone self-contained bundle inside `Sotto.app/Contents/Resources/`
+        if let resURL = Bundle.main.resourceURL {
+            let bundledPyRoot = resURL.appendingPathComponent("python")
+            let bundledPy = bundledPyRoot.appendingPathComponent("bin/python3").path
+            let bundledASR = resURL.appendingPathComponent("runtime/bin/qwen3_asr_server").path
+            if fm.isExecutableFile(atPath: bundledPy) {
+                pythonPath = bundledPy
+                env["PYTHONHOME"] = bundledPyRoot.path
+                env["PYTHONDONTWRITEBYTECODE"] = "1"
+                env.removeValue(forKey: "PYTHONPATH")
+                env.removeValue(forKey: "VIRTUAL_ENV")
+                if fm.isExecutableFile(atPath: bundledASR) {
+                    env["SOTTO_ASR_BINARY"] = bundledASR
+                }
+            }
         }
 
-        guard let pythonPath = candidates.first(where: { fm.isExecutableFile(atPath: $0) }) else {
+        // 2. Fallback: developer / source checkout virtualenvs
+        if pythonPath == nil {
+            var candidates: [String] = []
+            if let envPy = env["SOTTO_PYTHON"] {
+                candidates.append(envPy)
+            }
+            let bundleURL = Bundle.main.bundleURL
+            let repoFromDist = bundleURL.deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+            candidates.append(repoFromDist.appendingPathComponent(".venv/bin/python").path)
+            candidates.append(home.appendingPathComponent("workspace/sotto/.venv/bin/python").path)
+            candidates.append(home.appendingPathComponent("projects/sotto/.venv/bin/python").path)
+            let cfgURL = sottoHome.appendingPathComponent("config.json")
+            if let data = try? Data(contentsOf: cfgURL),
+               let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+               let asrBin = obj["asr_binary"] as? String
+            {
+                let repo = URL(fileURLWithPath: asrBin).deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+                candidates.append(repo.appendingPathComponent(".venv/bin/python").path)
+            }
+            pythonPath = candidates.first(where: { fm.isExecutableFile(atPath: $0) })
+        }
+
+        guard let resolvedPython = pythonPath else {
             throw NSError(
                 domain: "SottoDaemon",
                 code: 1,
-                userInfo: [NSLocalizedDescriptionKey: "Could not locate Sotto .venv/bin/python. Start sottod via `sotto up` or set SOTTO_PYTHON."]
+                userInfo: [NSLocalizedDescriptionKey: "Could not locate Sotto Python runtime. Reinstall Sotto.app or run `sotto up`."]
             )
         }
 
@@ -135,8 +158,9 @@ final class SottoClient {
         logHandle?.seekToEndOfFile()
 
         let proc = Process()
-        proc.executableURL = URL(fileURLWithPath: pythonPath)
+        proc.executableURL = URL(fileURLWithPath: resolvedPython)
         proc.arguments = ["-m", "sotto.daemon", "--log-file", logPath]
+        proc.environment = env
         proc.standardOutput = logHandle
         proc.standardError = logHandle
         proc.standardInput = FileHandle.nullDevice

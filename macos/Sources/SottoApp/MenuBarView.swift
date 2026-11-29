@@ -120,18 +120,29 @@ struct MenuBarView: View {
 
             HStack(spacing: 8) {
                 if !controller.isDaemonOnline {
-                    Button {
-                        Task { await controller.startAndWarmDaemon() }
-                    } label: {
+                    VStack(alignment: .leading, spacing: 4) {
+                        Button {
+                            Task { await controller.startAndWarmDaemon() }
+                        } label: {
+                            if controller.isStartingDaemon {
+                                HStack(spacing: 6) {
+                                    ProgressView().controlSize(.small)
+                                    Text("Starting & warming models…")
+                                }
+                            } else {
+                                Label("Start & Warm", systemImage: "play.fill")
+                            }
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .controlSize(.small)
+                        .disabled(controller.isStartingDaemon)
+
                         if controller.isStartingDaemon {
-                            ProgressView().controlSize(.small)
-                        } else {
-                            Label("Start & Warm", systemImage: "play.fill")
+                            Text("First launch downloads ~3 GB of local models once.")
+                                .font(.system(size: 10.5))
+                                .foregroundStyle(.secondary)
                         }
                     }
-                    .buttonStyle(.borderedProminent)
-                    .controlSize(.small)
-                    .disabled(controller.isStartingDaemon)
                 } else {
                     Button {
                         Task { await controller.toggleManualDictation() }

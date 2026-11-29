@@ -62,9 +62,14 @@ class SottoConfig:
         if CONFIG_PATH.exists():
             data = json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
             valid = {k: v for k, v in data.items() if k in cls.__dataclass_fields__}
-            return cls(**valid)
-        cfg = cls()
-        cfg.save()
+            cfg = cls(**valid)
+        else:
+            cfg = cls()
+            cfg.save()
+        # Allow standalone Sotto.app bundle to point directly to its embedded qwen3_asr_server
+        env_asr = os.environ.get("SOTTO_ASR_BINARY")
+        if env_asr and Path(env_asr).is_file():
+            cfg.asr_binary = env_asr
         return cfg
 
     def save(self) -> None:
