@@ -121,6 +121,9 @@ def build_command_messages(
 def deterministic_cleanup(text: str) -> str:
     """Fast zero-LLM cleanup used in `raw` mode and as final safety polish."""
     out = text.strip()
+    # Guard against ASR echoing the hotword prompt on silent/near-empty audio
+    if out.startswith("常用词：") or out.startswith("常用词:"):
+        return ""
     out = re.sub(
         r"^<(?:transcript|selected|output)>\s*|\s*</(?:transcript|selected|output)>$",
         "",

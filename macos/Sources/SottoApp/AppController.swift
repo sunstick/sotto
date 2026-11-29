@@ -27,6 +27,9 @@ final class AppController: ObservableObject {
     @Published var soundCueEnabled: Bool = true {
         didSet { UserDefaults.standard.set(soundCueEnabled, forKey: "sotto.soundCue") }
     }
+    @Published var autoStopOnSilence: Bool = true {
+        didSet { UserDefaults.standard.set(autoStopOnSilence, forKey: "sotto.autoStopSilence") }
+    }
 
     // Live UI & status state
     @Published var hudPhase: HUDPhase = .hidden
@@ -48,10 +51,19 @@ final class AppController: ObservableObject {
     private lazy var hud = FloatingHUDWindowController(controller: self)
 
     private var activeWS: URLSessionWebSocketTask?
+    private var wsReady: Bool = false
+    private var bufferedPCM: [Data] = []
     private var activeMode: String = "clean"
     private var activeStyle: String = "default"
     private var activeSelectedText: String = ""
     private var isRecording = false
+    private var isHandsFreeLocked = false
+    private var speechDetectedInSession = false
+    private var lastSpeechAt: TimeInterval = 0
+    private var sessionStartedAt: TimeInterval = 0
+    private let silenceAutoStopSeconds: TimeInterval = 1.6
+    private let speechLevelThreshold: Float = 0.06
+    private var silenceTimer: Timer?
     private var hideToastTask: Task<Void, Never>?
     private var pollTimer: Timer?
 
@@ -92,6 +104,9 @@ final class AppController: ObservableObject {
         if UserDefaults.standard.object(forKey: "sotto.soundCue") != nil {
             soundCueEnabled = UserDefaults.standard.bool(forKey: "sotto.soundCue")
         }
+        if UserDefaults.standard.object(forKey: "sotto.autoStopSilence") != nil {
+            autoStopOnSilence = UserDefaults.standard.bool(forKey: "sotto.autoStopSilence")
+        }
     }
 
     private func wireCallbacks() {
@@ -102,9 +117,15 @@ final class AppController: ObservableObject {
         }
         hotkeyManager.onLockHandsFree = { [weak self] in
             Task { @MainActor in
-                guard let self, case .recording(let isCmd, let style, _) = self.hudPhase else { return }
-                self.hudPhase = .recording(isCommand: isCmd, style: style, locked: true)
+                guard let self, self.isRecording else { return }
+                self.isHandsFreeLocked = true
+                self.hudPhase = .recording(
+                    isCommand: self.activeMode == "command",
+                    style: self.activeStyle,
+                    locked: true
+                )
                 self.hud.reposition()
+                self.startSilenceWatchdog()
             }
         }
         hotkeyManager.onReleaseCommit = { [weak self] in
@@ -120,13 +141,25 @@ final class AppController: ObservableObject {
 
         audio.onAudioLevel = { [weak self] lvl in
             Task { @MainActor in
-                self?.audioLevel = lvl
+                guard let self else { return }
+                self.audioLevel = lvl
+                if self.isRecording && lvl >= self.speechLevelThreshold {
+                    self.speechDetectedInSession = true
+                    self.lastSpeechAt = Date().timeIntervalSinceReferenceDate
+                }
             }
         }
         audio.onPCMChunk = { [weak self] pcm in
             Task { @MainActor in
-                guard let self, let ws = self.activeWS, self.isRecording else { return }
-                try? await ws.send(.data(pcm))
+                guard let self, self.isRecording else { return }
+                if self.wsReady, let ws = self.activeWS {
+                    try? await ws.send(.data(pcm))
+                } else {
+                    // Buffer early audio captured during the ~5-20ms WS handshake so no first syllable is lost
+                    if self.bufferedPCM.count < 100 {
+                        self.bufferedPCM.append(pcm)
+                    }
+                }
             }
         }
     }
@@ -237,17 +270,13 @@ final class AppController: ObservableObject {
         lastError = nil
 
         if !ContextAndPaste.microphoneAuthorized() {
+            hotkeyManager.resetSessionState()
             ContextAndPaste.requestMicrophonePermission { [weak self] granted in
                 self?.hasMicPermission = granted
                 if !granted {
                     self?.showErrorToast("Grant Microphone permission in System Settings")
                 }
             }
-            return
-        }
-
-        if !(await client.isHealthy()) {
-            showErrorToast("sottod offline — click Start in menu bar")
             return
         }
 
@@ -269,6 +298,26 @@ final class AppController: ObservableObject {
         livePreview = ""
         pipelinedClauses = 0
         audioLevel = 0
+        wsReady = false
+        bufferedPCM.removeAll(keepingCapacity: true)
+        isHandsFreeLocked = false
+        speechDetectedInSession = false
+        sessionStartedAt = Date().timeIntervalSinceReferenceDate
+        lastSpeechAt = sessionStartedAt
+
+        // Show HUD and start mic capture IMMEDIATELY (0 ms perceived latency!) while WS connects
+        isRecording = true
+        hudPhase = .recording(isCommand: effectiveMode == "command", style: resolvedStyle, locked: false)
+        hud.show()
+
+        do {
+            try audio.start()
+        } catch {
+            isRecording = false
+            hotkeyManager.resetSessionState()
+            showErrorToast(error.localizedDescription)
+            return
+        }
 
         let ws = client.openDictationStream(
             mode: effectiveMode,
@@ -278,15 +327,20 @@ final class AppController: ObservableObject {
         activeWS = ws
 
         do {
-            // Wait for `{"type":"ready"}` from sottod
+            // Wait for `{"type":"ready"}` from sottod while audio is already capturing into bufferedPCM
             let firstMsg = try await ws.receive()
+            guard self.activeWS === ws else { return }
             guard case .string(let text) = firstMsg,
                   let data = text.data(using: .utf8),
                   let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
                   (obj["type"] as? String) == "ready"
             else {
+                stopSilenceWatchdog()
+                audio.stop()
                 ws.cancel(with: .goingAway, reason: nil)
                 activeWS = nil
+                isRecording = false
+                hotkeyManager.resetSessionState()
                 showErrorToast("ASR stream failed to initialize")
                 return
             }
@@ -304,28 +358,77 @@ final class AppController: ObservableObject {
                 }
             }
 
-            isRecording = true
-            hudPhase = .recording(isCommand: effectiveMode == "command", style: resolvedStyle, locked: false)
-            hud.show()
-
-            try audio.start()
+            // Flush any early PCM chunks captured during handshake
+            let early = bufferedPCM
+            bufferedPCM.removeAll(keepingCapacity: true)
+            for chunk in early {
+                try await ws.send(.data(chunk))
+            }
+            wsReady = true
             startReceiveLoop(ws: ws)
         } catch {
+            stopSilenceWatchdog()
             audio.stop()
             ws.cancel(with: .goingAway, reason: nil)
             activeWS = nil
+            wsReady = false
             isRecording = false
-            showErrorToast(error.localizedDescription)
+            hotkeyManager.resetSessionState()
+            showErrorToast("sottod offline — click Start in menu bar")
         }
     }
 
+    private func startSilenceWatchdog() {
+        stopSilenceWatchdog()
+        guard autoStopOnSilence else { return }
+        silenceTimer = Timer.scheduledTimer(withTimeInterval: 0.2, repeats: true) { [weak self] _ in
+            Task { @MainActor in
+                guard let self, self.isRecording, self.isHandsFreeLocked, self.autoStopOnSilence else { return }
+                let now = Date().timeIntervalSinceReferenceDate
+                // Wait until the user actually starts speaking (or live preview received), then commit after 1.6s of silence
+                let hasSpoken = self.speechDetectedInSession || !self.livePreview.isEmpty
+                if hasSpoken && (now - self.lastSpeechAt) >= self.silenceAutoStopSeconds {
+                    await self.commitDictation()
+                }
+            }
+        }
+    }
+
+    private func stopSilenceWatchdog() {
+        silenceTimer?.invalidate()
+        silenceTimer = nil
+    }
+
     func commitDictation() async {
-        guard isRecording, let ws = activeWS else { return }
+        guard isRecording else { return }
         isRecording = false
+        isHandsFreeLocked = false
+        stopSilenceWatchdog()
         hotkeyManager.resetSessionState()
         audio.stop()
         hudPhase = .finalizing(isCommand: activeMode == "command")
         hud.reposition()
+
+        // Wait briefly if WS handshake is still finishing on an ultra-short utterance
+        var waited = 0
+        while !wsReady && activeWS != nil && waited < 20 {
+            try? await Task.sleep(nanoseconds: 50_000_000)
+            waited += 1
+        }
+        guard let ws = activeWS, wsReady else {
+            activeWS?.cancel(with: .goingAway, reason: nil)
+            activeWS = nil
+            hudPhase = .hidden
+            hud.hide()
+            return
+        }
+
+        // Flush any final tail PCM captured right before stop
+        let tail = bufferedPCM
+        bufferedPCM.removeAll(keepingCapacity: true)
+        for chunk in tail {
+            try? await ws.send(.data(chunk))
+        }
 
         let payload: [String: Any] = [
             "type": "commit",
@@ -342,6 +445,7 @@ final class AppController: ObservableObject {
         } catch {
             ws.cancel(with: .goingAway, reason: nil)
             activeWS = nil
+            wsReady = false
             showErrorToast("Commit failed: \(error.localizedDescription)")
         }
     }
@@ -349,13 +453,19 @@ final class AppController: ObservableObject {
     func cancelDictation() async {
         guard isRecording || activeWS != nil else { return }
         isRecording = false
+        isHandsFreeLocked = false
+        stopSilenceWatchdog()
         hotkeyManager.resetSessionState()
         audio.stop()
+        bufferedPCM.removeAll(keepingCapacity: true)
         if let ws = activeWS {
-            try? await ws.send(.string(#"{"type":"cancel"}"#))
+            if wsReady {
+                try? await ws.send(.string(#"{"type":"cancel"}"#))
+            }
             ws.cancel(with: .normalClosure, reason: nil)
         }
         activeWS = nil
+        wsReady = false
         hudPhase = .hidden
         hud.hide()
     }

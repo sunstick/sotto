@@ -119,7 +119,11 @@ struct FloatingHUDView: View {
                 }
 
                 Spacer(minLength: 8)
-                Text(locked ? "Press hotkey to finish · Esc cancel" : "Esc to cancel")
+                Text(
+                    locked
+                        ? (controller.autoStopOnSilence ? "Pause to finish · Esc cancel" : "Tap hotkey to finish · Esc cancel")
+                        : "Esc to cancel"
+                )
                     .font(.system(size: 10))
                     .foregroundStyle(.white.opacity(0.45))
             }

@@ -140,6 +140,10 @@ class SottoDaemon:
         if not raw_text.strip():
             return "", {"llm_ms": 0.0, "llm_ttft_ms": 0.0, "prefix_cache_hit": False}
 
+        # Filter silent-audio hotword prompt echo before Stage-2 LLM
+        if raw_text.strip().startswith(("常用词：", "常用词:")):
+            return "", {"llm_ms": 0.0, "llm_ttft_ms": 0.0, "prefix_cache_hit": False}
+
         if mode == "raw":
             out = apply_snippets(deterministic_cleanup(raw_text), self.snippets())
             return out, {"llm_ms": 0.0, "llm_ttft_ms": 0.0, "prefix_cache_hit": False}

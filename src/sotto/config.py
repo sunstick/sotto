@@ -21,8 +21,8 @@ class SottoConfig:
     asr_binary: str = str(PROJECT_ROOT / ".runtime" / "bin" / "qwen3_asr_server")
     asr_model_repo: str = "mlx-community/Qwen3-ASR-0.6B-4bit"
     asr_cache_limit_mb: int = 256
-    asr_decode_interval_ms: int = 500
-    asr_first_decode_ms: int = 600
+    asr_decode_interval_ms: int = 250
+    asr_first_decode_ms: int = 300
     asr_max_segment_seconds: float = 25.0
 
     # Stage 2 LLM cleanup (local MLX worker with persistent system-prompt KV cache)

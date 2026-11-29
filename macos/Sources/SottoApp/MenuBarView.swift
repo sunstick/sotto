@@ -248,6 +248,10 @@ struct MenuBarView: View {
                 .font(.system(size: 12))
                 .controlSize(.small)
 
+            Toggle("Auto-finish on silence (Locked mode)", isOn: $controller.autoStopOnSilence)
+                .font(.system(size: 12))
+                .controlSize(.small)
+
             Toggle("Chime when text is ready", isOn: $controller.soundCueEnabled)
                 .font(.system(size: 12))
                 .controlSize(.small)
