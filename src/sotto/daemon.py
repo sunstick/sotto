@@ -220,7 +220,11 @@ class SottoDaemon:
         if warm_llm:
             tasks.append(("llm", self.llm.ensure_started(warm_terms=terms)))
 
-        results = await asyncio.gather(*(t for _, t in tasks))
+        try:
+            results = await asyncio.gather(*(t for _, t in tasks))
+        except Exception as exc:
+            log.exception("Warmup failed")
+            return web.json_response({"error": str(exc)}, status=500)
         for (name, _), ep in zip(tasks, results):
             out[name] = {"port": ep.port, "pid": ep.pid, "startup_s": ep.startup_s}
         out["total_s"] = round(time.perf_counter() - t0, 2)

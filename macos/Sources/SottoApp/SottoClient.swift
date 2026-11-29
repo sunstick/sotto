@@ -54,8 +54,18 @@ final class SottoClient {
         req.timeoutInterval = 1200 // First run downloads ~3 GB of local 4-bit models
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
         req.httpBody = try JSONSerialization.data(withJSONObject: ["asr": asr, "llm": llm])
-        let (_, resp) = try await session.data(for: req)
-        guard (resp as? HTTPURLResponse)?.statusCode == 200 else {
+        let (data, resp) = try await session.data(for: req)
+        let status = (resp as? HTTPURLResponse)?.statusCode ?? 0
+        guard status == 200 else {
+            if let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+               let errMsg = obj["error"] as? String, !errMsg.isEmpty
+            {
+                throw NSError(
+                    domain: "SottoDaemon",
+                    code: status,
+                    userInfo: [NSLocalizedDescriptionKey: errMsg]
+                )
+            }
             throw URLError(.badServerResponse)
         }
     }
