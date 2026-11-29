@@ -36,7 +36,7 @@
 
 Zero Homebrew, zero Python, zero Xcode, and zero compiling required.
 
-1. Download **`Sotto-v0.3.1-arm64.dmg`** from [**GitHub Releases**](https://github.com/sunstick/sotto/releases/latest).
+1. Download **`Sotto-v0.3.2-arm64.dmg`** from [**GitHub Releases**](https://github.com/sunstick/sotto/releases/latest).
 2. Open the `.dmg` and drag **Sotto** into **Applications**.
 3. **First launch** (Sotto is an open-source indie app without a paid Apple notarization certificate, so macOS Gatekeeper blocks downloaded unsigned apps until cleared once):
    ```bash
@@ -76,7 +76,7 @@ ln -sf "$(pwd)/.venv/bin/sotto" ~/.local/bin/sotto
 To build a self-contained `.dmg` yourself:
 
 ```bash
-bash macos/scripts/build_dmg.sh 0.3.0
+bash macos/scripts/build_dmg.sh
 ```
 
 </details>
