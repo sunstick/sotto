@@ -12,8 +12,7 @@
   <a href="https://github.com/sunstick/sotto/releases/latest"><strong>⬇️ Download Sotto.dmg (Apple Silicon)</strong></a> ·
   <a href="#install">Install</a> ·
   <a href="#how-to-use">How to Use</a> ·
-  <a href="#customize-dictionary--snippets">Dictionary &amp; Snippets</a> ·
-  <a href="#troubleshooting">Troubleshooting</a> ·
+  <a href="#faq--uninstall">FAQ &amp; Uninstall</a> ·
   <a href="#under-the-hood">Under the Hood</a>
 </p>
 
@@ -30,23 +29,23 @@
 
 ## Install
 
-**Requirements:** Apple Silicon Mac (`M1` / `M2` / `M3` / `M4`) · macOS 14+ · 16 GB RAM recommended (8 GB supported via lightweight mode) · ~4 GB free disk space.
+**Requirements:** Apple Silicon Mac (`M1` / `M2` / `M3` / `M4`) · macOS 14+ · 16 GB RAM recommended (8 GB supported via Low-RAM Mode) · ~4 GB free disk space.
 
-### Option 1 · Download Native `.dmg` Installer (Recommended — No Build Required)
+### Option 1 · Download `.dmg` Installer (Recommended)
 
 Zero Homebrew, zero Python, zero Xcode, and zero compiling required.
 
-1. Download **`Sotto-v0.3.2-arm64.dmg`** from [**GitHub Releases**](https://github.com/sunstick/sotto/releases/latest).
-2. Open the `.dmg` and drag **Sotto** into **Applications**.
-3. **First launch** (Sotto is an open-source indie app without a paid Apple notarization certificate, so macOS Gatekeeper blocks downloaded unsigned apps until cleared once):
+1. Download the latest **`Sotto-v*-arm64.dmg`** from [**GitHub Releases**](https://github.com/sunstick/sotto/releases/latest).
+2. Open the `.dmg` and drag **Sotto** into **`/Applications`** (or **`~/Applications`** on non-admin corporate Macs).
+3. **First launch** — clear macOS Gatekeeper's unsigned-app quarantine flag once and open Sotto:
    ```bash
-   xattr -cr /Applications/Sotto.app
-   open /Applications/Sotto.app
+   xattr -cr /Applications/Sotto.app 2>/dev/null || xattr -cr ~/Applications/Sotto.app
+   open -a Sotto
    ```
 4. Click the **`waveform`** icon in the top macOS menu bar:
    - Click **Grant** to allow **Microphone** access.
-   - Click **Grant Accessibility** for single-key hold-to-talk + automatic paste (on a personal Mac), **or** click **Use Clipboard Mode** (on a corporate / MDM Mac where Accessibility is locked — automatically switches to zero-permission **`⌥ + Space`** hold-to-talk + ready chime + `⌘V`).
-   - Click **Start & Warm** — on first run, Sotto automatically downloads ~3 GB of local 4-bit models once into `~/.cache/huggingface/hub`.
+   - Click **Grant Accessibility** for single-key hold-to-talk + auto-paste (personal Mac), **or** click **Use Clipboard Mode** on locked-down corporate / MDM Macs (uses zero-permission **`⌥ + Space`** + ready chime + `⌘V`).
+   - Click **Start & Warm** — on first run, Sotto downloads ~3 GB of quantized local models once into `~/.cache/huggingface/hub`.
    - Once the status dot turns green, hold your hotkey anywhere to dictate!
 
 <details>
@@ -63,21 +62,17 @@ cd sotto
 bash scripts/install.sh
 ```
 
-> **In mainland China or on a slow HuggingFace connection?**  
-> Prefix with a mirror: `HF_ENDPOINT=https://hf-mirror.com bash scripts/install.sh`
-
-To put the `sotto` CLI on your global `PATH` without activating `.venv`:
-
-```bash
-mkdir -p ~/.local/bin
-ln -sf "$(pwd)/.venv/bin/sotto" ~/.local/bin/sotto
-```
-
-To build a self-contained `.dmg` yourself:
-
-```bash
-bash macos/scripts/build_dmg.sh
-```
+- **Slow HuggingFace connection / Mainland China**: prefix with `HF_ENDPOINT=https://hf-mirror.com bash scripts/install.sh`.
+- **Add `sotto` CLI to `PATH`**:
+  ```bash
+  mkdir -p ~/.local/bin && ln -sf "$(pwd)/.venv/bin/sotto" ~/.local/bin/sotto
+  ```
+- **Package a self-contained `.dmg`**:
+  ```bash
+  bash macos/scripts/build_dmg.sh
+  ```
+- **Keep macOS permissions across local rebuilds**: ad-hoc signatures reset TCC permissions on recompile. Create a self-signed **Code Signing** certificate named `Sotto Dev` in **Keychain Access → Certificate Assistant → Create a Certificate…**, then run `bash macos/scripts/build_app.sh --install`.
+- **Reclaim ~400 MB of C++/Swift build intermediates**: `rm -rf .build macos/.build`.
 
 </details>
 
@@ -92,79 +87,45 @@ bash macos/scripts/build_dmg.sh
 | **Cancel** | Press **`Esc`** while holding | Press **`Esc`** while holding | Aborts recording immediately |
 
 ### Menu Bar Controls
+
 Click the **`waveform`** icon in the menu bar to:
-- **Change hotkey**: single-modifier **Right Option (`⌥`) / `Fn` / Right Command (`⌘`)** (with Accessibility), or zero-permission **`Option + Space` / `Control + Space`** (works on locked-down corporate Macs)
-- **Manage Dictionary & Snippets**: click **`Dictionary & Snippets…`** to add familiar names, technical jargon, or replacement snippets directly from the native app window (takes effect immediately)
-- **Switch mode**: **Clean (LLM)** for smart cleanup, or **Raw (Fast)** for instant ~250 ms transcription
-- **Pick tone style**: **Auto (by App)** automatically adapts to what you're using:
+- **Dictionary & Snippets…** — Add custom names, acronyms, technical jargon (supports comma-separated bulk input), or voice expansion triggers (e.g. `"my email"` → `"you@example.com"`). Takes effect immediately with no restart.
+- **Hotkey** — Choose single-modifier **Right `⌥` / `Fn` / Right `⌘`** (with Accessibility) or zero-permission **`⌥ + Space` / `⌃ + Space`**.
+- **Mode** — **Clean (LLM)** for smart filler/disfluency cleanup, or **Raw (Fast)** for instant ~250 ms verbatim transcription.
+- **Style** — **Auto (by App)** adapts tone automatically:
   - Slack, Lark, Messages, WeChat, Discord → `chat`
   - Mail, Outlook, Spark → `email`
   - Cursor, VS Code, Terminal, Ghostty, iTerm2 → `code`
   - Everything else → `default`
-- **Free memory anytime**: Click **Unload LLM** (drops memory from ~3.3 GB down to ~0.8 GB) or **Stop**. Sotto also auto-unloads idle models automatically (LLM after 10 min, ASR after 20 min).
-- **Re-copy recent dictations**: Click any recent item in the menu bar list.
+- **Memory & History** — Click **Unload LLM** (drops memory from ~3.3 GB to ~0.8 GB) or **Stop** anytime (models also auto-unload after 10–20 min idle). Click any recent item to copy it again.
 
 ---
 
-## Customize Dictionary & Snippets
+## FAQ & Uninstall
 
-Click **`Dictionary & Snippets…`** in the Sotto menu bar to add names, acronyms, technical jargon (supports comma-separated bulk input), or voice replacement snippets (e.g. `"my email" → "you@example.com"`). Changes take effect immediately with no restart.
+- **macOS says *"Sotto is damaged"* or *"Apple could not verify Sotto"***  
+  Sotto is an open-source indie build without a paid Apple notarization certificate. Run `xattr -cr /Applications/Sotto.app` (or `~/Applications/Sotto.app`) once in Terminal, then open it again.
 
-If you prefer the CLI (stored in the same local `~/.sotto/sotto.db`):
+- **Corporate / MDM Mac without admin access or Accessibility permission**  
+  Drag `Sotto.app` into `~/Applications` instead of `/Applications`, then click **Use Clipboard Mode** in the menu bar. Sotto will use Carbon `RegisterEventHotKey` (`⌥ + Space`) with zero system permissions required.
 
-```bash
-source .venv/bin/activate   # or just `sotto` if linked to ~/.local/bin
+- **Low-RAM Mode for 8 GB Macs (~2.3 GB instead of ~3.4 GB)**  
+  Set `"llm_model_repo": "mlx-community/Qwen3-1.7B-4bit"` in `~/.sotto/config.json`, then click **Stop** → **Start & Warm** in the menu bar (switch back to `"mlx-community/Qwen3-4B-Instruct-2507-4bit"` anytime).
 
-# Personal dictionary (improves spelling for names, acronyms, and jargon)
-sotto dict add "sglang-omni"
-sotto dict add "Antigravity"
-sotto dict list
-
-# Voice snippets (say the trigger phrase to expand it automatically)
-sotto snippet add "my email" "you@example.com"
-sotto snippet add "我的地址" "123 Main St, San Francisco, CA"
-sotto snippet list
-```
-
-### Low-RAM Mode (for 8 GB Macs)
-
-If you want a lighter footprint (~2.28 GB instead of ~3.35 GB), switch the cleanup model to 1.7B:
-
-```bash
-sotto up --llm-model mlx-community/Qwen3-1.7B-4bit
-```
-
-Switch back to the default 4B quality profile anytime:
-
-```bash
-sotto up --llm-model mlx-community/Qwen3-4B-Instruct-2507-4bit
-```
-
----
-
-## Troubleshooting
-
-- **Sotto says Accessibility or Microphone is missing after rebuilding from source**:  
-  By default, local builds use an ad-hoc signature, so macOS resets permissions if you recompile `Sotto.app`. To keep permissions permanently across rebuilds, open **Keychain Access → Certificate Assistant → Create a Certificate…**, create a self-signed **Code Signing** certificate named `Sotto Dev`, and re-run `bash macos/scripts/build_app.sh --install` (it auto-detects `Sotto Dev`).
-- **Menu bar app says it can't find `.venv/bin/python`**:  
-  Run `sotto up --warm` once inside your cloned `sotto` folder so `~/.sotto/config.json` saves the path, then click **Refresh** in the menu bar.
-- **Using CLI `sotto rec` inside `tmux` or an IDE terminal gets silence**:  
-  macOS binds CLI microphone permission to the host terminal app (and `tmux` can attach to the wrong host). Use **`Sotto.app`** for everyday dictation — it owns its own app permissions cleanly.
-- **Reclaim ~400 MB of build files after installation**:
+- **Uninstall completely**  
   ```bash
-  rm -rf .build macos/.build
-  ```
-- **Uninstall completely**:
-  ```bash
-  sotto down
-  rm -rf /Applications/Sotto.app ~/.sotto
+  curl -fsSL -X POST http://127.0.0.1:18765/v1/shutdown 2>/dev/null || true
+  osascript -e 'tell application "Sotto" to quit' 2>/dev/null || true
+  rm -rf /Applications/Sotto.app ~/Applications/Sotto.app ~/.sotto
+  # Optional: also delete cached HuggingFace models (~3 GB)
+  # rm -rf ~/.cache/huggingface/hub/models--mlx-community--Qwen3-*
   ```
 
 ---
 
 ## Under the Hood
 
-Sotto pairs [`sglang-omni`](https://github.com/sgl-project/sglang-omni)'s native C++ MLX speech runtime (`qwen3_asr_server`) with a local KV-prefix-cached MLX LLM worker (`sotto.llm_worker`), coordinated by a lightweight local daemon (`sottod`) serving both `Sotto.app` (`127.0.0.1:18765`) and the CLI (`~/.sotto/sottod.sock`).
+Sotto pairs [`sglang-omni`](https://github.com/sgl-project/sglang-omni)'s native C++ MLX speech runtime (`qwen3_asr_server`) with a KV-prefix-cached MLX LLM worker (`sotto.llm_worker`), coordinated by a lightweight local daemon (`sottod`) serving both `Sotto.app` (`127.0.0.1:18765`) and the `sotto` CLI (`~/.sotto/sottod.sock`).
 
 ```text
 [Sotto.app (Native SwiftUI Menu Bar)  |  sotto CLI]
@@ -193,14 +154,23 @@ See [docs/architecture-and-benchmark.md](docs/architecture-and-benchmark.md) for
 | Active unified memory (`top MEM`, 3 LRU prefixes) | — | **`3.35–3.58 GB`** (drops to **`0.78 GB`** after unloading LLM) |
 
 <details>
-<summary>CLI Power-User Commands &amp; Reproducing Benchmarks</summary>
+<summary>CLI Reference &amp; Reproducing Benchmarks</summary>
+
+> Note: macOS binds CLI microphone permission to the host terminal app (`tmux` may attach to the wrong host); prefer **`Sotto.app`** for everyday dictation.
 
 ```bash
-# Daemon lifecycle
+# Daemon lifecycle & model selection
 sotto up --warm
+sotto up --llm-model mlx-community/Qwen3-1.7B-4bit   # 8 GB Low-RAM profile
 sotto status
 sotto unload --target llm
 sotto down
+
+# Personal dictionary & voice snippets (shared with Sotto.app in ~/.sotto/sotto.db)
+sotto dict add "sglang-omni"
+sotto dict list
+sotto snippet add "my email" "you@example.com"
+sotto snippet list
 
 # Terminal dictation, file transcription, and Voice Command Mode
 sotto rec --style chat
