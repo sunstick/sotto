@@ -7,7 +7,7 @@ struct SottoMenuBarApp: App {
 
     var body: some Scene {
         MenuBarExtra {
-            MenuBarView(controller: controller)
+            MenuBarView(controller: controller, updater: controller.updater)
         } label: {
             Image(systemName: controller.menuBarIcon)
                 .accessibilityLabel("Sotto")

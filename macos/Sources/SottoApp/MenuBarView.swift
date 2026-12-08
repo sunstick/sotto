@@ -3,10 +3,14 @@ import SwiftUI
 
 struct MenuBarView: View {
     @ObservedObject var controller: AppController
+    @ObservedObject var updater: UpdateManager
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
             headerSection
+            if updater.shouldShowBanner {
+                updateBanner
+            }
             if !controller.hasMicPermission {
                 microphoneBanner
             }
@@ -41,6 +45,9 @@ struct MenuBarView: View {
                     .foregroundStyle(.cyan)
                 Text("Sotto")
                     .font(.system(size: 15, weight: .bold))
+                Text("v\(updater.currentVersion)")
+                    .font(.system(size: 10.5, design: .monospaced))
+                    .foregroundStyle(.tertiary)
             }
             Spacer()
             if controller.isDaemonOnline, let st = controller.daemonStatus {
@@ -65,6 +72,147 @@ struct MenuBarView: View {
                 .padding(.vertical, 3)
                 .background(.quaternary.opacity(0.6), in: Capsule())
             }
+        }
+    }
+
+    // MARK: - Updates
+
+    @ViewBuilder
+    private var updateBanner: some View {
+        switch updater.state {
+        case .available(let release):
+            VStack(alignment: .leading, spacing: 7) {
+                HStack(spacing: 6) {
+                    Image(systemName: "arrow.down.circle.fill")
+                        .font(.system(size: 12))
+                        .foregroundStyle(.cyan)
+                    Text("Update Available · v\(release.version)")
+                        .font(.system(size: 11.5, weight: .semibold))
+                    Spacer()
+                }
+                let sizeHint: String = {
+                    if let bytes = release.dmgSize, bytes > 0 {
+                        return String(format: " · %.0f MB", Double(bytes) / (1024 * 1024))
+                    }
+                    return ""
+                }()
+                Text("v\(updater.currentVersion) → v\(release.version)\(sizeHint)")
+                    .font(.system(size: 10.5))
+                    .foregroundStyle(.secondary)
+                HStack(spacing: 8) {
+                    Button(release.dmgURL != nil ? "Upgrade Now" : "View Release") {
+                        Task { await controller.installAvailableUpdate(release) }
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.small)
+
+                    Button("Notes") {
+                        NSWorkspace.shared.open(release.htmlURL)
+                    }
+                    .controlSize(.small)
+
+                    Spacer()
+
+                    Button("Later") {
+                        updater.dismissBanner(for: release.version)
+                    }
+                    .font(.system(size: 10.5))
+                    .buttonStyle(.plain)
+                    .foregroundStyle(.secondary)
+                }
+            }
+            .padding(9)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(Color.cyan.opacity(0.10), in: RoundedRectangle(cornerRadius: 8))
+
+        case .downloading(let release, let progress, let receivedMB, let totalMB):
+            VStack(alignment: .leading, spacing: 6) {
+                HStack {
+                    Text("Downloading v\(release.version)…")
+                        .font(.system(size: 11.5, weight: .semibold))
+                    Spacer()
+                    Button("Cancel") {
+                        updater.cancelDownload()
+                    }
+                    .controlSize(.mini)
+                }
+                ProgressView(value: progress)
+                    .controlSize(.small)
+                Text(
+                    totalMB > 0
+                        ? String(format: "%.1f / %.1f MB (%.0f%%)", receivedMB, totalMB, progress * 100)
+                        : String(format: "%.1f MB", receivedMB)
+                )
+                .font(.system(size: 10.5, design: .monospaced))
+                .foregroundStyle(.secondary)
+            }
+            .padding(9)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(Color.cyan.opacity(0.10), in: RoundedRectangle(cornerRadius: 8))
+
+        case .installing(let release, let stage):
+            HStack(spacing: 8) {
+                ProgressView().controlSize(.small)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Upgrading to v\(release.version)")
+                        .font(.system(size: 11.5, weight: .semibold))
+                    Text(stage)
+                        .font(.system(size: 10.5))
+                        .foregroundStyle(.secondary)
+                }
+                Spacer()
+            }
+            .padding(9)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(Color.cyan.opacity(0.10), in: RoundedRectangle(cornerRadius: 8))
+
+        case .failed(let message, let release):
+            VStack(alignment: .leading, spacing: 6) {
+                HStack(spacing: 6) {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(.orange)
+                    Text("Update Failed")
+                        .font(.system(size: 11.5, weight: .semibold))
+                        .foregroundStyle(.orange)
+                }
+                Text(message)
+                    .font(.system(size: 10.5))
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                HStack(spacing: 8) {
+                    Button("Retry") {
+                        if let release {
+                            Task { await controller.installAvailableUpdate(release) }
+                        } else {
+                            Task { await controller.checkForUpdates() }
+                        }
+                    }
+                    .controlSize(.small)
+
+                    if let release {
+                        Button("Open Release") {
+                            NSWorkspace.shared.open(release.htmlURL)
+                        }
+                        .controlSize(.small)
+                    }
+
+                    Spacer()
+
+                    Button("Dismiss") {
+                        updater.state = .idle
+                    }
+                    .font(.system(size: 10.5))
+                    .buttonStyle(.plain)
+                    .foregroundStyle(.secondary)
+                }
+            }
+            .padding(9)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(Color.orange.opacity(0.12), in: RoundedRectangle(cornerRadius: 8))
+
+        default:
+            EmptyView()
         }
     }
 
@@ -365,17 +513,48 @@ struct MenuBarView: View {
     // MARK: - Footer
 
     private var footerSection: some View {
-        HStack {
+        HStack(spacing: 8) {
             Button("Refresh") {
                 controller.refreshPermissions()
                 Task { await controller.refreshStatus() }
             }
             .controlSize(.small)
 
+            updateFooterButton
+
             Spacer()
 
             Button("Quit Sotto") {
                 NSApplication.shared.terminate(nil)
+            }
+            .controlSize(.small)
+        }
+    }
+
+    @ViewBuilder
+    private var updateFooterButton: some View {
+        switch updater.state {
+        case .checking:
+            HStack(spacing: 4) {
+                ProgressView().controlSize(.mini)
+                Text("Checking…")
+                    .font(.system(size: 11))
+                    .foregroundStyle(.secondary)
+            }
+        case .upToDate:
+            Button {
+                Task { await controller.checkForUpdates() }
+            } label: {
+                Label("Up to date", systemImage: "checkmark.circle.fill")
+                    .font(.system(size: 11))
+                    .foregroundStyle(.green)
+            }
+            .buttonStyle(.plain)
+        case .downloading, .installing:
+            EmptyView()
+        default:
+            Button("Check Updates") {
+                Task { await controller.checkForUpdates() }
             }
             .controlSize(.small)
         }

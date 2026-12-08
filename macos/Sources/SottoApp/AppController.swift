@@ -47,6 +47,8 @@ final class AppController: ObservableObject {
     @Published var hotkeyActive: Bool = false
     @Published var lastError: String?
 
+    let updater = UpdateManager()
+
     private let client = SottoClient()
     private let audio = AudioCapture()
     private let hotkeyManager = HotkeyManager()
@@ -78,6 +80,7 @@ final class AppController: ObservableObject {
         hotkeyManager.hotkey = hotkeyChoice
         hotkeyActive = hotkeyManager.start()
         startPolling()
+        updater.startPeriodicChecks()
         Task { await refreshStatus() }
     }
 
@@ -239,6 +242,18 @@ final class AppController: ObservableObject {
         try? await client.shutdown()
         try? await Task.sleep(nanoseconds: 300_000_000)
         await refreshStatus()
+    }
+
+    // MARK: - Updates
+
+    func checkForUpdates() async {
+        await updater.checkForUpdates(userInitiated: true)
+    }
+
+    func installAvailableUpdate(_ release: AppReleaseInfo) async {
+        await updater.upgrade(to: release) { [weak self] in
+            await self?.stopDaemon()
+        }
     }
 
     // MARK: - Dictation Lifecycle
