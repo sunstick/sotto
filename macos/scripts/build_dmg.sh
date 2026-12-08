@@ -15,7 +15,7 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 MACOS_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
 PROJECT_ROOT="$(cd "$MACOS_DIR/.." && pwd)"
-DEFAULT_VERSION="$(defaults read "$MACOS_DIR/Info.plist" CFBundleShortVersionString 2>/dev/null || echo 0.3.2)"
+DEFAULT_VERSION="$(defaults read "$MACOS_DIR/Info.plist" CFBundleShortVersionString 2>/dev/null || echo 0.3.3)"
 VERSION="${1:-$DEFAULT_VERSION}"
 DEPLOYMENT_TARGET="${MACOSX_DEPLOYMENT_TARGET:-14.0}"
 
@@ -123,9 +123,11 @@ done
 
 echo "==> [5/6] Signing standalone Sotto.app..."
 SIGN_ID="${SOTTO_SIGN_IDENTITY:-}"
-if [[ -z "$SIGN_ID" ]]; then
+if [[ "$SIGN_ID" == "adhoc" || "$SIGN_ID" == "-" ]]; then
+  SIGN_ID=""
+elif [[ -z "$SIGN_ID" ]]; then
   SIGN_ID="$(security find-identity -v -p codesigning 2>/dev/null \
-    | sed -En 's/.*"(Sotto Dev|Apple Development:[^"]*)".*/\1/p' | head -n 1 || true)"
+    | sed -En 's/.*"(Developer ID Application:[^"]*|Sotto Dev|Apple Development:[^"]*)".*/\1/p' | head -n 1 || true)"
 fi
 
 # Sign nested Mach-O binaries & dylibs first, then the outer bundle
