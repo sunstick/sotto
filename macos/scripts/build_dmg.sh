@@ -125,7 +125,7 @@ echo "==> [5/6] Signing standalone Sotto.app..."
 SIGN_ID="${SOTTO_SIGN_IDENTITY:-}"
 if [[ -z "$SIGN_ID" ]]; then
   SIGN_ID="$(security find-identity -v -p codesigning 2>/dev/null \
-    | sed -n 's/.*"\\(Sotto Dev\\|Apple Development:[^"]*\\)".*/\\1/p' | head -n 1 || true)"
+    | sed -En 's/.*"(Sotto Dev|Apple Development:[^"]*)".*/\1/p' | head -n 1 || true)"
 fi
 
 # Sign nested Mach-O binaries & dylibs first, then the outer bundle
@@ -141,8 +141,13 @@ while IFS= read -r -d '' bin; do
   fi
 done < <(find "$APP_BUNDLE/Contents/Resources" -type f \( -name "*.dylib" -o -name "*.so" -o -perm -111 \) -print0)
 
+ENTITLEMENTS="$MACOS_DIR/Sotto.entitlements"
 if [[ -n "$SIGN_ID" ]]; then
-  codesign --force --options runtime --sign "$SIGN_ID" "$APP_BUNDLE"
+  APP_SIGN_ARGS=(--force --options runtime --sign "$SIGN_ID")
+  if [[ -f "$ENTITLEMENTS" ]]; then
+    APP_SIGN_ARGS+=(--entitlements "$ENTITLEMENTS")
+  fi
+  codesign "${APP_SIGN_ARGS[@]}" "$APP_BUNDLE"
 else
   codesign --force --sign - --identifier com.sunstick.sotto "$APP_BUNDLE"
 fi

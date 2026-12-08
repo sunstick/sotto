@@ -46,12 +46,17 @@ SIGN_ID="${SOTTO_SIGN_IDENTITY:-}"
 if [[ -z "$SIGN_ID" ]]; then
   # Auto-pick a local "Sotto Dev" or "Apple Development" identity if present
   SIGN_ID="$(security find-identity -v -p codesigning 2>/dev/null \
-    | sed -n 's/.*"\\(Sotto Dev\\|Apple Development:[^"]*\\)".*/\\1/p' | head -n 1 || true)"
+    | sed -En 's/.*"(Sotto Dev|Apple Development:[^"]*)".*/\1/p' | head -n 1 || true)"
 fi
 
+ENTITLEMENTS="$MACOS_DIR/Sotto.entitlements"
 if [[ -n "$SIGN_ID" ]]; then
   echo "==> Signing $APP_BUNDLE with identity: $SIGN_ID"
-  codesign --force --deep --options runtime --sign "$SIGN_ID" "$APP_BUNDLE"
+  SIGN_ARGS=(--force --deep --options runtime --sign "$SIGN_ID")
+  if [[ -f "$ENTITLEMENTS" ]]; then
+    SIGN_ARGS+=(--entitlements "$ENTITLEMENTS")
+  fi
+  codesign "${SIGN_ARGS[@]}" "$APP_BUNDLE"
 else
   echo "==> Signing $APP_BUNDLE with ad-hoc signature (bundle ID: com.sunstick.sotto)"
   codesign --force --deep --sign - --identifier com.sunstick.sotto "$APP_BUNDLE"
