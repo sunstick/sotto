@@ -1,12 +1,23 @@
 import AppKit
 import SwiftUI
 
+@MainActor
+private final class MenuBarHoverState: ObservableObject {
+    @Published var hoveredHistoryID: Int?
+    @Published var copiedHistoryID: Int?
+    @Published var hoveredDictionaryRow: Bool = false
+    @Published var hoveredRefresh: Bool = false
+    @Published var hoveredCheckUpdates: Bool = false
+    @Published var hoveredQuit: Bool = false
+}
+
 struct MenuBarView: View {
     @ObservedObject var controller: AppController
     @ObservedObject var updater: UpdateManager
+    @StateObject private var hover = MenuBarHoverState()
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 12) {
+        VStack(alignment: .leading, spacing: 11) {
             headerSection
             if !controller.hasMicPermission {
                 microphoneBanner
@@ -31,7 +42,7 @@ struct MenuBarView: View {
             }
             footerSection
         }
-        .padding(14)
+        .padding(16)
         .frame(width: 330)
     }
 
@@ -47,7 +58,7 @@ struct MenuBarView: View {
                     .font(.system(size: 15, weight: .bold))
                 Text("v\(updater.currentVersion)")
                     .font(.system(size: 10.5, design: .monospaced))
-                    .foregroundStyle(.tertiary)
+                    .foregroundStyle(.secondary)
             }
             Spacer()
             if controller.isDaemonOnline, let st = controller.daemonStatus {
@@ -55,7 +66,7 @@ struct MenuBarView: View {
                 HStack(spacing: 5) {
                     Circle().fill(.green).frame(width: 7, height: 7)
                     Text(String(format: "%.2f GB", gb))
-                        .font(.system(size: 11.5, design: .monospaced))
+                        .font(.system(size: 11, design: .monospaced))
                         .foregroundStyle(.secondary)
                 }
                 .padding(.horizontal, 8)
@@ -65,7 +76,7 @@ struct MenuBarView: View {
                 HStack(spacing: 5) {
                     Circle().fill(.orange).frame(width: 7, height: 7)
                     Text("Offline")
-                        .font(.system(size: 11.5))
+                        .font(.system(size: 11))
                         .foregroundStyle(.secondary)
                 }
                 .padding(.horizontal, 8)
@@ -349,13 +360,18 @@ struct MenuBarView: View {
                         )
                     }
                     .buttonStyle(.borderedProminent)
+                    .tint(isRecordingNow ? .red : .accentColor)
                     .controlSize(.small)
 
-                    Button("Unload LLM") {
-                        Task { await controller.unloadLLM() }
+                    Spacer()
+
+                    if controller.daemonStatus?.llm.state == "warm" {
+                        Button("Unload LLM") {
+                            Task { await controller.unloadLLM() }
+                        }
+                        .controlSize(.small)
+                        .help("Free Stage-2 LLM RAM while keeping ASR warm")
                     }
-                    .controlSize(.small)
-                    .disabled(controller.daemonStatus?.llm.state != "warm")
 
                     Button("Stop") {
                         Task { await controller.stopDaemon() }
@@ -379,33 +395,46 @@ struct MenuBarView: View {
     }
 
     private func workerRow(title: String, worker: WorkerStatus) -> some View {
-        HStack {
+        let isWarm = worker.state == "warm"
+        return HStack(spacing: 6) {
+            Circle()
+                .fill(isWarm ? Color.green : Color.secondary.opacity(0.4))
+                .frame(width: 6, height: 6)
             Text(title)
                 .fontWeight(.semibold)
-                .frame(width: 34, alignment: .leading)
-            Text(worker.state == "warm" ? "warm" : "cold")
-                .foregroundStyle(worker.state == "warm" ? .green : .secondary)
-            Text(shortModelName(worker.model))
-                .foregroundStyle(.secondary)
+                .frame(width: 30, alignment: .leading)
+            Text(cleanModelName(worker.model))
+                .foregroundStyle(isWarm ? Color.primary.opacity(0.85) : Color.secondary)
                 .lineLimit(1)
-                .truncationMode(.middle)
+                .truncationMode(.tail)
             Spacer()
-            if let fp = worker.memory.footprint_mb {
+            if isWarm, let fp = worker.memory.footprint_mb {
                 Text(String(format: "%.0f MB", fp))
                     .font(.system(size: 11, design: .monospaced))
                     .foregroundStyle(.secondary)
+            } else {
+                Text("cold")
+                    .font(.system(size: 10.5))
+                    .foregroundStyle(.tertiary)
             }
         }
+        .help("\(title): \(worker.model) (\(worker.state))")
     }
 
-    private func shortModelName(_ repo: String) -> String {
-        repo.split(separator: "/").last.map(String.init) ?? repo
+    private func cleanModelName(_ repo: String) -> String {
+        let base = repo.split(separator: "/").last.map(String.init) ?? repo
+        // Trim noisy quantization / date suffixes like "-Instruct-2507-4bit" or "-4bit" for clean display
+        let trimmed = base
+            .replacingOccurrences(of: "-Instruct-2507-4bit", with: "")
+            .replacingOccurrences(of: "-Instruct-4bit", with: "")
+            .replacingOccurrences(of: "-4bit", with: "")
+        return trimmed
     }
 
     // MARK: - Settings
 
     private var settingsSection: some View {
-        VStack(alignment: .leading, spacing: 8) {
+        VStack(alignment: .leading, spacing: 7) {
             HStack {
                 Text("Hotkey")
                     .font(.system(size: 12))
@@ -451,83 +480,171 @@ struct MenuBarView: View {
                 .controlSize(.small)
             }
 
-            Toggle("Clause-level LLM pipelining", isOn: $controller.clausePipelineEnabled)
-                .font(.system(size: 12))
-                .controlSize(.small)
-
-            Toggle("Chime when text is ready", isOn: $controller.soundCueEnabled)
-                .font(.system(size: 12))
-                .controlSize(.small)
+            HStack {
+                Text("Clause-level LLM pipelining")
+                    .font(.system(size: 12))
+                Spacer()
+                Toggle("", isOn: $controller.clausePipelineEnabled)
+                    .labelsHidden()
+                    .toggleStyle(.switch)
+                    .controlSize(.mini)
+            }
+            .padding(.top, 2)
 
             HStack {
-                Button {
-                    controller.openDictionaryWindow()
-                } label: {
-                    let count = controller.daemonStatus?.dictionary_terms ?? controller.dictionaryTerms.count
-                    Label("Dictionary & Snippets (\(count))…", systemImage: "book.closed")
-                }
-                .controlSize(.small)
+                Text("Chime when text is ready")
+                    .font(.system(size: 12))
                 Spacer()
+                Toggle("", isOn: $controller.soundCueEnabled)
+                    .labelsHidden()
+                    .toggleStyle(.switch)
+                    .controlSize(.mini)
             }
 
-            Text("Hold \(controller.hotkeyChoice.shortHint) · Esc to cancel")
-                .font(.system(size: 10.5))
-                .foregroundStyle(.tertiary)
+            // Full-width native settings row instead of half-width gray button
+            Button {
+                controller.openDictionaryWindow()
+            } label: {
+                HStack(spacing: 6) {
+                    Image(systemName: "book.closed")
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(.secondary)
+                    Text("Dictionary & Snippets")
+                        .font(.system(size: 12))
+                        .foregroundStyle(.primary)
+                    Spacer()
+                    let count = controller.daemonStatus?.dictionary_terms ?? controller.dictionaryTerms.count
+                    Text("\(count)")
+                        .font(.system(size: 10.5, design: .monospaced))
+                        .foregroundStyle(.secondary)
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 1)
+                        .background(Color.primary.opacity(0.08), in: Capsule())
+                    Image(systemName: "chevron.right")
+                        .font(.system(size: 9.5, weight: .semibold))
+                        .foregroundStyle(.tertiary)
+                }
+                .padding(.horizontal, 6)
+                .padding(.vertical, 5)
+                .background(
+                    RoundedRectangle(cornerRadius: 6, style: .continuous)
+                        .fill(hover.hoveredDictionaryRow ? Color.primary.opacity(0.08) : Color.primary.opacity(0.035))
+                )
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .onHover { hover.hoveredDictionaryRow = $0 }
+            .padding(.top, 2)
         }
     }
 
     // MARK: - History
 
     private var historySection: some View {
-        VStack(alignment: .leading, spacing: 5) {
-            Text("Recent (click to copy)")
-                .font(.system(size: 11, weight: .semibold))
-                .foregroundStyle(.secondary)
-
-            ForEach(controller.recentHistory.prefix(4)) { item in
-                Button {
-                    controller.copyHistoryItem(item)
-                } label: {
-                    HStack(alignment: .top, spacing: 6) {
-                        Text(item.clean_text)
-                            .font(.system(size: 11.5))
-                            .foregroundStyle(.primary)
-                            .lineLimit(2)
-                            .multilineTextAlignment(.leading)
-                        Spacer(minLength: 4)
-                        if let e2e = item.timings_ms?["release_e2e_ms"]?.doubleValue ?? item.timings_ms?["e2e_ms"]?.doubleValue {
-                            Text(String(format: "%.1fs", e2e / 1000.0))
-                                .font(.system(size: 10, design: .monospaced))
-                                .foregroundStyle(.tertiary)
-                        }
-                    }
-                    .padding(.vertical, 3)
-                    .padding(.horizontal, 6)
-                    .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
+        VStack(alignment: .leading, spacing: 4) {
+            HStack {
+                Text("Recent")
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundStyle(.secondary)
+                Spacer()
+                Text("Click to copy")
+                    .font(.system(size: 10))
+                    .foregroundStyle(.tertiary)
             }
+
+            VStack(spacing: 2) {
+                ForEach(controller.recentHistory.prefix(3)) { item in
+                    let isHovered = hover.hoveredHistoryID == item.id
+                    let isCopied = hover.copiedHistoryID == item.id
+                    Button {
+                        controller.copyHistoryItem(item)
+                        hover.copiedHistoryID = item.id
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) {
+                            if hover.copiedHistoryID == item.id {
+                                hover.copiedHistoryID = nil
+                            }
+                        }
+                    } label: {
+                        HStack(spacing: 6) {
+                            Text(item.clean_text)
+                                .font(.system(size: 11.5))
+                                .foregroundStyle(.primary)
+                                .lineLimit(1)
+                                .truncationMode(.tail)
+                            Spacer(minLength: 4)
+                            if isCopied {
+                                Label("Copied", systemImage: "checkmark")
+                                    .font(.system(size: 10, weight: .semibold))
+                                    .foregroundStyle(.green)
+                            } else if isHovered {
+                                Image(systemName: "doc.on.doc")
+                                    .font(.system(size: 10))
+                                    .foregroundStyle(.secondary)
+                            } else if let e2e = item.timings_ms?["release_e2e_ms"]?.doubleValue
+                                ?? item.timings_ms?["e2e_ms"]?.doubleValue
+                            {
+                                Text(String(format: "%.1fs", e2e / 1000.0))
+                                    .font(.system(size: 10, design: .monospaced))
+                                    .foregroundStyle(.tertiary)
+                            }
+                        }
+                        .padding(.vertical, 4.5)
+                        .padding(.horizontal, 6)
+                        .background(
+                            RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                .fill(isHovered ? Color.primary.opacity(0.08) : Color.clear)
+                        )
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .help(item.clean_text)
+                    .onHover { hovering in
+                        hover.hoveredHistoryID = hovering ? item.id : (hover.hoveredHistoryID == item.id ? nil : hover.hoveredHistoryID)
+                    }
+                }
+            }
+            .padding(.horizontal, -6)
         }
     }
 
     // MARK: - Footer
 
     private var footerSection: some View {
-        HStack(spacing: 8) {
-            Button("Refresh") {
+        HStack(spacing: 10) {
+            Button {
                 controller.refreshPermissions()
                 Task { await controller.refreshStatus() }
+            } label: {
+                Image(systemName: "arrow.clockwise")
+                    .font(.system(size: 11, weight: .medium))
+                    .foregroundStyle(hover.hoveredRefresh ? .primary : .secondary)
+                    .frame(width: 22, height: 22)
+                    .background(
+                        RoundedRectangle(cornerRadius: 5, style: .continuous)
+                            .fill(hover.hoveredRefresh ? Color.primary.opacity(0.08) : Color.clear)
+                    )
             }
-            .controlSize(.small)
+            .buttonStyle(.plain)
+            .onHover { hover.hoveredRefresh = $0 }
+            .help("Refresh status & permissions")
 
             updateFooterButton
 
             Spacer()
 
-            Button("Quit Sotto") {
+            Button("Quit") {
                 NSApplication.shared.terminate(nil)
             }
-            .controlSize(.small)
+            .font(.system(size: 11.5))
+            .buttonStyle(.plain)
+            .foregroundStyle(hover.hoveredQuit ? .primary : .secondary)
+            .padding(.horizontal, 6)
+            .padding(.vertical, 3)
+            .background(
+                RoundedRectangle(cornerRadius: 5, style: .continuous)
+                    .fill(hover.hoveredQuit ? Color.primary.opacity(0.08) : Color.clear)
+            )
+            .onHover { hover.hoveredQuit = $0 }
         }
     }
 
@@ -545,9 +662,23 @@ struct MenuBarView: View {
             Button {
                 Task { await controller.checkForUpdates() }
             } label: {
-                Label("Up to date", systemImage: "checkmark.circle.fill")
-                    .font(.system(size: 11))
-                    .foregroundStyle(.green)
+                HStack(spacing: 4) {
+                    Image(systemName: "checkmark.circle.fill")
+                        .font(.system(size: 11))
+                        .foregroundStyle(.green)
+                    Text("Up to date")
+                        .font(.system(size: 11))
+                        .foregroundStyle(.secondary)
+                }
+            }
+            .buttonStyle(.plain)
+        case .available(let release) where updater.bannerDismissedVersion == release.version:
+            Button {
+                updater.bannerDismissedVersion = nil
+            } label: {
+                Label("v\(release.version) available", systemImage: "arrow.down.circle.fill")
+                    .font(.system(size: 11, weight: .medium))
+                    .foregroundStyle(.cyan)
             }
             .buttonStyle(.plain)
         case .downloading, .installing:
@@ -556,7 +687,16 @@ struct MenuBarView: View {
             Button("Check Updates") {
                 Task { await controller.checkForUpdates() }
             }
-            .controlSize(.small)
+            .font(.system(size: 11.5))
+            .buttonStyle(.plain)
+            .foregroundStyle(hover.hoveredCheckUpdates ? .primary : .secondary)
+            .padding(.horizontal, 6)
+            .padding(.vertical, 3)
+            .background(
+                RoundedRectangle(cornerRadius: 5, style: .continuous)
+                    .fill(hover.hoveredCheckUpdates ? Color.primary.opacity(0.08) : Color.clear)
+            )
+            .onHover { hover.hoveredCheckUpdates = $0 }
         }
     }
 }

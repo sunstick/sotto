@@ -3,15 +3,23 @@ import SwiftUI
 
 @main
 struct SottoMenuBarApp: App {
-    @StateObject private var controller = AppController()
+    @NSApplicationDelegateAdaptor(SottoAppDelegate.self) private var appDelegate
 
     var body: some Scene {
-        MenuBarExtra {
-            MenuBarView(controller: controller, updater: controller.updater)
-        } label: {
-            Image(systemName: controller.menuBarIcon)
-                .accessibilityLabel("Sotto")
+        Settings {
+            EmptyView()
         }
-        .menuBarExtraStyle(.window)
+    }
+}
+
+@MainActor
+final class SottoAppDelegate: NSObject, NSApplicationDelegate {
+    private var controller: AppController?
+    private var menuBarController: MenuBarPanelController?
+
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        let controller = AppController()
+        self.controller = controller
+        self.menuBarController = MenuBarPanelController(controller: controller)
     }
 }
