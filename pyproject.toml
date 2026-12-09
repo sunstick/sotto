@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "sotto"
-version = "0.3.4"
+version = "0.3.5"
 description = "100% local Wispr Flow on Apple Silicon powered by sglang-omni native MLX"
 requires-python = ">=3.12"
 dependencies = [
