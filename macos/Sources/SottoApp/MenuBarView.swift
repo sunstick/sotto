@@ -8,9 +8,6 @@ struct MenuBarView: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
             headerSection
-            if updater.shouldShowBanner {
-                updateBanner
-            }
             if !controller.hasMicPermission {
                 microphoneBanner
             }
@@ -29,6 +26,9 @@ struct MenuBarView: View {
                 historySection
             }
             Divider()
+            if updater.shouldShowBanner {
+                updateBanner
+            }
             footerSection
         }
         .padding(14)
