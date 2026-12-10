@@ -130,10 +130,21 @@ elif [[ -z "$SIGN_ID" ]]; then
     | sed -En 's/.*"(Developer ID Application:[^"]*|Sotto Dev|Apple Development:[^"]*)".*/\1/p' | head -n 1 || true)"
 fi
 
-# Sign nested Mach-O binaries & dylibs first, then the outer bundle
+# Sign nested Mach-O binaries & dylibs first, then the outer bundle.
+# Only enable Hardened Runtime (--options runtime) for Apple-issued identities
+# with a real Team ID; self-signed certs (e.g. "Sotto Dev") have TeamIdentifier=not set,
+# which causes dyld library validation to reject bundled libpython/libmlx at launch.
+USE_HARDENED_RUNTIME=false
+if [[ "$SIGN_ID" == "Developer ID Application:"* || "$SIGN_ID" == "Apple Development:"* ]]; then
+  USE_HARDENED_RUNTIME=true
+fi
+
 SIGN_ARGS=(--force --sign -)
 if [[ -n "$SIGN_ID" ]]; then
-  SIGN_ARGS=(--force --options runtime --sign "$SIGN_ID")
+  SIGN_ARGS=(--force --sign "$SIGN_ID")
+  if [[ "$USE_HARDENED_RUNTIME" == true ]]; then
+    SIGN_ARGS+=(--options runtime)
+  fi
 fi
 
 # Sign Mach-O shared libraries & executables inside Resources
@@ -145,7 +156,10 @@ done < <(find "$APP_BUNDLE/Contents/Resources" -type f \( -name "*.dylib" -o -na
 
 ENTITLEMENTS="$MACOS_DIR/Sotto.entitlements"
 if [[ -n "$SIGN_ID" ]]; then
-  APP_SIGN_ARGS=(--force --options runtime --sign "$SIGN_ID")
+  APP_SIGN_ARGS=(--force --sign "$SIGN_ID")
+  if [[ "$USE_HARDENED_RUNTIME" == true ]]; then
+    APP_SIGN_ARGS+=(--options runtime)
+  fi
   if [[ -f "$ENTITLEMENTS" ]]; then
     APP_SIGN_ARGS+=(--entitlements "$ENTITLEMENTS")
   fi
@@ -154,6 +168,19 @@ else
   codesign --force --sign - --identifier com.sunstick.sotto "$APP_BUNDLE"
 fi
 codesign --verify --strict "$APP_BUNDLE"
+
+echo "==> [5.5/6] Smoke-testing signed embedded runtime..."
+PYTHONHOME="$APP_PY_ROOT" PYTHONDONTWRITEBYTECODE=1 \
+  "$APP_PY_ROOT/bin/python3" -c "import sotto, mlx.core as mx; print('sotto + mlx ok:', mx.__name__)"
+if ! "$APP_BUNDLE/Contents/Resources/runtime/bin/qwen3_asr_server" --help >/dev/null 2>&1; then
+  # Verify it didn't fail due to dyld library loading
+  ASR_ERR="$("$APP_BUNDLE/Contents/Resources/runtime/bin/qwen3_asr_server" --help 2>&1 || true)"
+  if echo "$ASR_ERR" | grep -q "dyld\["; then
+    echo "Error: signed qwen3_asr_server failed dyld load:" >&2
+    echo "$ASR_ERR" >&2
+    exit 1
+  fi
+fi
 
 echo "==> [6/6] Packaging $DMG_PATH ..."
 ln -s /Applications "$STAGE_DIR/Applications"

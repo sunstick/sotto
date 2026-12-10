@@ -422,7 +422,7 @@ final class UpdateManager: ObservableObject {
 
         _ = try? runProcess(
             "/usr/bin/codesign",
-            arguments: ["--force", "--options", "runtime", "--entitlements", tmpEnt.path, "--sign", "Sotto Dev", appURL.path]
+            arguments: ["--force", "--entitlements", tmpEnt.path, "--sign", "Sotto Dev", appURL.path]
         )
     }
 

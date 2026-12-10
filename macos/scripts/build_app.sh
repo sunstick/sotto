@@ -52,7 +52,10 @@ fi
 ENTITLEMENTS="$MACOS_DIR/Sotto.entitlements"
 if [[ -n "$SIGN_ID" ]]; then
   echo "==> Signing $APP_BUNDLE with identity: $SIGN_ID"
-  SIGN_ARGS=(--force --deep --options runtime --sign "$SIGN_ID")
+  SIGN_ARGS=(--force --deep --sign "$SIGN_ID")
+  if [[ "$SIGN_ID" == "Developer ID Application:"* || "$SIGN_ID" == "Apple Development:"* ]]; then
+    SIGN_ARGS+=(--options runtime)
+  fi
   if [[ -f "$ENTITLEMENTS" ]]; then
     SIGN_ARGS+=(--entitlements "$ENTITLEMENTS")
   fi
