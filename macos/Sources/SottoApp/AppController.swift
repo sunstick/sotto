@@ -62,6 +62,8 @@ final class AppController: ObservableObject {
     private var activeStyle: String = "default"
     private var activeSelectedText: String = ""
     private var isRecording = false
+    private var isAcceptingPCM = false
+    private var dictationSessionID: UInt64 = 0
     private var hideToastTask: Task<Void, Never>?
     private var pollTimer: Timer?
 
@@ -133,7 +135,7 @@ final class AppController: ObservableObject {
         }
         audio.onPCMChunk = { [weak self] pcm in
             Task { @MainActor in
-                guard let self, self.isRecording else { return }
+                guard let self, self.isAcceptingPCM else { return }
                 if self.wsReady, let ws = self.activeWS {
                     try? await ws.send(.data(pcm))
                 } else {
@@ -303,17 +305,38 @@ final class AppController: ObservableObject {
         wsReady = false
         bufferedPCM.removeAll(keepingCapacity: true)
 
-        // Show HUD and start mic capture IMMEDIATELY (0 ms perceived latency!) while WS connects
+        // Show HUD and start mic capture asynchronously off the main thread while WS connects
+        dictationSessionID &+= 1
+        let sessionID = dictationSessionID
         isRecording = true
+        isAcceptingPCM = true
         hudPhase = .recording(isCommand: effectiveMode == "command", style: resolvedStyle)
         hud.show()
 
         do {
-            try audio.start()
+            try await audio.startAsync()
+        } catch is CancellationError {
+            if self.dictationSessionID == sessionID {
+                isRecording = false
+                isAcceptingPCM = false
+                hotkeyManager.resetSessionState()
+                hudPhase = .hidden
+                hud.hide()
+            }
+            return
         } catch {
-            isRecording = false
-            hotkeyManager.resetSessionState()
-            showErrorToast(error.localizedDescription)
+            if self.dictationSessionID == sessionID {
+                isRecording = false
+                isAcceptingPCM = false
+                hotkeyManager.resetSessionState()
+                showErrorToast(error.localizedDescription)
+            }
+            return
+        }
+
+        // If user already released or cancelled while audio was starting, bail cleanly.
+        guard self.dictationSessionID == sessionID, self.isRecording else {
+            audio.stop()
             return
         }
 
@@ -337,6 +360,7 @@ final class AppController: ObservableObject {
                 ws.cancel(with: .goingAway, reason: nil)
                 activeWS = nil
                 isRecording = false
+                isAcceptingPCM = false
                 hotkeyManager.resetSessionState()
                 showErrorToast("ASR stream failed to initialize")
                 return
@@ -369,6 +393,7 @@ final class AppController: ObservableObject {
             activeWS = nil
             wsReady = false
             isRecording = false
+            isAcceptingPCM = false
             hotkeyManager.resetSessionState()
             showErrorToast("sottod offline — click Start in menu bar")
         }
@@ -378,9 +403,13 @@ final class AppController: ObservableObject {
         guard isRecording else { return }
         isRecording = false
         hotkeyManager.resetSessionState()
-        audio.stop()
         hudPhase = .finalizing(isCommand: activeMode == "command")
         hud.reposition()
+
+        let finalTail = await audio.stopAndDrainTailAsync()
+        // Allow any in-flight @MainActor onPCMChunk tasks queued just before stop to land first
+        await Task.yield()
+        isAcceptingPCM = false
 
         // Wait briefly if WS handshake is still finishing on an ultra-short utterance
         var waited = 0
@@ -391,14 +420,18 @@ final class AppController: ObservableObject {
         guard let ws = activeWS, wsReady else {
             activeWS?.cancel(with: .goingAway, reason: nil)
             activeWS = nil
+            bufferedPCM.removeAll(keepingCapacity: true)
             hudPhase = .hidden
             hud.hide()
             return
         }
 
         // Flush any final tail PCM captured right before stop
-        let tail = bufferedPCM
+        var tail = bufferedPCM
         bufferedPCM.removeAll(keepingCapacity: true)
+        if !finalTail.isEmpty {
+            tail.append(finalTail)
+        }
         for chunk in tail {
             try? await ws.send(.data(chunk))
         }
@@ -425,7 +458,9 @@ final class AppController: ObservableObject {
 
     func cancelDictation() async {
         guard isRecording || activeWS != nil else { return }
+        dictationSessionID &+= 1
         isRecording = false
+        isAcceptingPCM = false
         hotkeyManager.resetSessionState()
         audio.stop()
         bufferedPCM.removeAll(keepingCapacity: true)
@@ -485,6 +520,7 @@ final class AppController: ObservableObject {
                         ws.cancel(with: .goingAway, reason: nil)
                         self.activeWS = nil
                         self.isRecording = false
+                        self.isAcceptingPCM = false
                         self.audio.stop()
                         self.showErrorToast(msg)
                         return
@@ -497,6 +533,7 @@ final class AppController: ObservableObject {
                         self.activeWS = nil
                         if self.isRecording {
                             self.isRecording = false
+                            self.isAcceptingPCM = false
                             self.audio.stop()
                         }
                         self.hudPhase = .hidden
