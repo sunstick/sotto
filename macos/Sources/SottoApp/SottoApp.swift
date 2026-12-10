@@ -1,13 +1,15 @@
 import AppKit
-import SwiftUI
 
 @main
-struct SottoMenuBarApp: App {
-    @NSApplicationDelegateAdaptor(SottoAppDelegate.self) private var appDelegate
-
-    var body: some Scene {
-        Settings {
-            EmptyView()
+enum SottoEntry {
+    @MainActor
+    static func main() {
+        let app = NSApplication.shared
+        app.setActivationPolicy(.accessory)
+        let delegate = SottoAppDelegate()
+        app.delegate = delegate
+        withExtendedLifetime(delegate) {
+            app.run()
         }
     }
 }
@@ -21,5 +23,16 @@ final class SottoAppDelegate: NSObject, NSApplicationDelegate {
         let controller = AppController()
         self.controller = controller
         self.menuBarController = MenuBarPanelController(controller: controller)
+    }
+
+    func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
+        false
+    }
+
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        // Re-opening Sotto from Spotlight/Applications opens the menu bar popover
+        // instead of spawning an empty window.
+        menuBarController?.open()
+        return false
     }
 }
