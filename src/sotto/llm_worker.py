@@ -216,8 +216,18 @@ class CachedMLXWorkerEngine:
                 "tps": round(gen_tokens / gen_s, 1) if gen_tokens > 1 else 0.0,
             }
 
-    def cleanup(self, raw_text: str, terms: list[str], *, style: str = "default", max_tokens: int = 384) -> dict[str, Any]:
-        prefix_msgs, user_msgs, marker = build_cleanup_messages(raw_text, terms, style=style)
+    def cleanup(
+        self,
+        raw_text: str,
+        terms: list[str],
+        *,
+        style: str = "default",
+        context: str = "",
+        max_tokens: int = 384,
+    ) -> dict[str, Any]:
+        prefix_msgs, user_msgs, marker = build_cleanup_messages(
+            raw_text, terms, style=style, context=context
+        )
         return self._run_with_prefix(prefix_msgs, user_msgs, marker, max_tokens)
 
     def command_rewrite(
@@ -278,9 +288,15 @@ async def _serve_worker(args: argparse.Namespace) -> None:
         raw_text = str(body.get("raw_text", ""))
         terms = [str(t) for t in body.get("terms", [])]
         style = normalize_style(body.get("style"))
+        context = str(body.get("context", ""))
         max_tokens = int(body.get("max_tokens", args.max_tokens))
         result = await asyncio.to_thread(
-            engine.cleanup, raw_text, terms, style=style, max_tokens=max_tokens
+            engine.cleanup,
+            raw_text,
+            terms,
+            style=style,
+            context=context,
+            max_tokens=max_tokens,
         )
         return web.json_response(result)
 
@@ -503,6 +519,7 @@ class LLMSupervisor:
         terms: list[str],
         *,
         style: str = "default",
+        context: str = "",
         max_tokens: int | None = None,
     ) -> dict[str, Any]:
         ep = await self.ensure_started()
@@ -510,6 +527,7 @@ class LLMSupervisor:
             "raw_text": raw_text,
             "terms": terms,
             "style": style,
+            "context": context,
             "max_tokens": max_tokens or self.max_tokens,
         }
         async with aiohttp.ClientSession() as session:

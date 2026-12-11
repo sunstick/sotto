@@ -24,6 +24,7 @@ class SottoConfig:
     asr_decode_interval_ms: int = 250
     asr_first_decode_ms: int = 300
     asr_max_segment_seconds: float = 25.0
+    asr_short_utterance_full_decode_s: float = 5.0
 
     # Stage 2 LLM cleanup (local MLX worker with persistent system-prompt KV cache)
     llm_model_repo: str = "mlx-community/Qwen3-4B-Instruct-2507-4bit"
@@ -43,18 +44,7 @@ class SottoConfig:
     default_mode: str = "clean"    # raw | clean
     sample_rate: int = 16000
     channels: int = 1
-    default_hotwords: list[str] = field(
-        default_factory=lambda: [
-            "sglang-omni",
-            "Qwen3-ASR",
-            "MLX",
-            "sotto",
-            "sottod",
-            "Wispr Flow",
-            "Apple Silicon",
-            "OpenAI-compatible",
-        ]
-    )
+    default_hotwords: list[str] = field(default_factory=list)
 
     @classmethod
     def load(cls) -> "SottoConfig":

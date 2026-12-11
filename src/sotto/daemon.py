@@ -27,6 +27,7 @@ from sotto.prompts import (
     apply_snippets,
     build_asr_hotword_prompt,
     deterministic_cleanup,
+    format_glossary_entries,
     normalize_style,
 )
 from sotto.store import SottoStore
@@ -103,6 +104,9 @@ class SottoDaemon:
     def glossary_terms(self) -> list[str]:
         return [row["term"] for row in self.store.list_terms()]
 
+    def glossary_llm_entries(self) -> list[str]:
+        return format_glossary_entries(self.store.list_terms())
+
     def snippets(self) -> list[dict[str, Any]]:
         return self.store.list_snippets()
 
@@ -136,6 +140,7 @@ class SottoDaemon:
         *,
         style: str = "default",
         selected_text: str = "",
+        context: str = "",
     ) -> tuple[str, dict[str, Any]]:
         stripped_raw = raw_text.strip()
         if not stripped_raw:
@@ -159,7 +164,7 @@ class SottoDaemon:
                 "prefix_cache_hit": res["prefix_cache_hit"],
             }
 
-        res = await self.llm.cleanup(raw_text, terms, style=style)
+        res = await self.llm.cleanup(raw_text, terms, style=style, context=context)
         out = apply_snippets(res["clean_text"], self.snippets())
         return out, {
             "llm_ms": res["total_ms"],
@@ -210,7 +215,7 @@ class SottoDaemon:
         body = await req.json() if req.can_read_body else {}
         warm_asr = bool(body.get("asr", True))
         warm_llm = bool(body.get("llm", True))
-        terms = self.glossary_terms()
+        llm_terms = self.glossary_llm_entries()
 
         t0 = time.perf_counter()
         out: dict[str, Any] = {}
@@ -218,7 +223,7 @@ class SottoDaemon:
         if warm_asr:
             tasks.append(("asr", self.asr.ensure_started()))
         if warm_llm:
-            tasks.append(("llm", self.llm.ensure_started(warm_terms=terms)))
+            tasks.append(("llm", self.llm.ensure_started(warm_terms=llm_terms)))
 
         try:
             results = await asyncio.gather(*(t for _, t in tasks))
@@ -256,7 +261,7 @@ class SottoDaemon:
     def _schedule_prefix_rewarm(self) -> None:
         """If Stage-2 LLM is currently warm, refresh its cached KV prefix in the background."""
         if self.llm.is_running:
-            terms = self.glossary_terms()
+            terms = self.glossary_llm_entries()
             asyncio.create_task(self.llm.warm_prefix(terms))
 
     async def handle_dictionary_list(self, _req: web.Request) -> web.Response:
@@ -316,14 +321,16 @@ class SottoDaemon:
         mode = str(body.get("mode", self.cfg.default_mode))
         style = normalize_style(body.get("style"))
         selected_text = str(body.get("selected_text", ""))
+        context = str(body.get("context", ""))
         language = body.get("language")
         if not file_path.exists():
             return web.json_response({"error": f"File not found: {file_path}"}, status=404)
 
         t_total = time.perf_counter()
         wav_bytes, duration_s = await asyncio.to_thread(ensure_wav16k_bytes, file_path)
-        terms = self.glossary_terms()
-        hotword_prompt = build_asr_hotword_prompt(terms)
+        asr_terms = self.glossary_terms()
+        llm_terms = self.glossary_llm_entries()
+        hotword_prompt = build_asr_hotword_prompt(asr_terms, model_repo=self.cfg.asr_model_repo)
 
         raw_text, asr_ms = await self.asr.transcribe_wav_bytes(
             wav_bytes,
@@ -331,7 +338,7 @@ class SottoDaemon:
             language=language,
         )
         clean_text, llm_info = await self._run_stage2(
-            raw_text, mode, terms, style=style, selected_text=selected_text
+            raw_text, mode, llm_terms, style=style, selected_text=selected_text, context=context
         )
         e2e_ms = round((time.perf_counter() - t_total) * 1000.0, 1)
         timings = {"asr_ms": asr_ms, **llm_info, "e2e_ms": e2e_ms}
@@ -368,7 +375,7 @@ class SottoDaemon:
                 {"error": "Both selected_text and instruction are required"}, status=400
             )
         t0 = time.perf_counter()
-        terms = self.glossary_terms()
+        terms = self.glossary_llm_entries()
         clean_text, llm_info = await self._run_stage2(
             instruction, "command", terms, selected_text=selected_text
         )
@@ -402,19 +409,23 @@ class SottoDaemon:
         mode = req.query.get("mode", self.cfg.default_mode)
         style = normalize_style(req.query.get("style"))
         language = req.query.get("language") or None
+        context = req.query.get("context", "")
         use_pipeline = req.query.get("pipeline", "1") not in ("0", "false", "False")
         selected_text = ""
 
-        terms = self.glossary_terms()
-        hotword_prompt = build_asr_hotword_prompt(terms)
+        asr_terms = self.glossary_terms()
+        llm_terms = self.glossary_llm_entries()
+        hotword_prompt = build_asr_hotword_prompt(asr_terms, model_repo=self.cfg.asr_model_repo)
 
         if mode != "raw" and not self.llm.is_running:
-            asyncio.create_task(self.llm.ensure_started(warm_terms=terms))
+            asyncio.create_task(self.llm.ensure_started(warm_terms=llm_terms))
 
         pipeline: ClausePipeline | None = None
         if mode == "clean" and use_pipeline:
             pipeline = ClausePipeline(
-                cleanup_fn=lambda clause: self.llm.cleanup(clause, terms, style=style),
+                cleanup_fn=lambda clause: self.llm.cleanup(
+                    clause, llm_terms, style=style, context=context
+                ),
             )
 
         pcm_buf = bytearray()
@@ -492,6 +503,8 @@ class SottoDaemon:
                             mode = str(ctrl.get("mode", mode))
                             style = normalize_style(ctrl.get("style", style))
                             selected_text = str(ctrl.get("selected_text", selected_text))
+                            if "context" in ctrl:
+                                context = str(ctrl.get("context", context))
                             if mode != "clean" and pipeline is not None:
                                 await pipeline.cancel()
                                 pipeline = None
@@ -504,6 +517,8 @@ class SottoDaemon:
                             mode = str(ctrl.get("mode", mode))
                             style = normalize_style(ctrl.get("style", style))
                             selected_text = str(ctrl.get("selected_text", selected_text))
+                            if "context" in ctrl:
+                                context = str(ctrl.get("context", context))
                             t_release = time.perf_counter()
                             duration_s = round(len(pcm_buf) / (self.cfg.sample_rate * 2.0), 2)
 
@@ -528,6 +543,10 @@ class SottoDaemon:
                             raw_text = ""
                             asr_release_ms = 0.0
                             use_final_reuse = bool(ctrl.get("final_reuse", True))
+                            short_full_decode = (
+                                self.cfg.asr_short_utterance_full_decode_s > 0
+                                and duration_s <= self.cfg.asr_short_utterance_full_decode_s
+                            )
                             if use_final_reuse and session_id:
                                 wav_bytes = pcm16_to_wav_bytes(
                                     bytes(pcm_buf),
@@ -538,7 +557,7 @@ class SottoDaemon:
                                     wav_bytes,
                                     prompt=hotword_prompt,
                                     language=language,
-                                    realtime_session=session_id,
+                                    realtime_session=None if short_full_decode else session_id,
                                     guess_auto_language=(language is None),
                                 )
                             else:
@@ -557,14 +576,16 @@ class SottoDaemon:
                                 clean_text, llm_info = await self._run_stage2(
                                     raw_text,
                                     mode,
-                                    terms,
+                                    llm_terms,
                                     style=style,
                                     selected_text=selected_text,
+                                    context=context,
                                 )
 
                             release_e2e_ms = round((time.perf_counter() - t_release) * 1000.0, 1)
                             timings = {
                                 "asr_release_ms": asr_release_ms,
+                                "asr_full_decode": short_full_decode,
                                 **llm_info,
                                 "release_e2e_ms": release_e2e_ms,
                             }

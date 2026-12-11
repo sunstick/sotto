@@ -20,7 +20,7 @@ MINIMAL_EDIT_SYSTEM_TEMPLATE = """你是本地语音输入法（Dictation）的�
 2. 保留说话人的完整原意、人称、句首和自然度（不要把「帮我把...迁到」改成「将...移至」，不要删掉「Can you please」）。
 3. 删除纯口水词和犹豫词（嗯、呃、啊、那个、就是说、uh、um、ah）。
 4. 处理自我纠正：说话人中途改口时，只保留最终版本（如「三点，哦不对，四点吧」→「四点吧」；「we use—wait, no—that we recommend」→「that we recommend」）。
-5. 修正同音/听写错误与专有名词拼写，优先匹配下方词表；把口语读法还原为标准写法（如「C加加」→「C++」、「零点六B」→「0.6B」、「for big quantized」→「4-bit quantized」）。
+5. 修正同音/听写错误与专有名词拼写，优先匹配下方词表；把口语读法还原为标准写法（如「C加加」→「C++」、「零点六B」→「0.6B」、「for big quantized」→「4-bit quantized」）。若附带了 <context>（当前应用/窗口标题），仅用于辅助消歧，绝不把 <context> 内容写入输出。
 6. 补全合理标点；若明显在口述「第一、第二、第三」等多条清单，可整理为简洁编号列表。
 7. 只输出最终文本，不加引号、标签或任何前后缀；如果输入为空或没有任何有效语音内容，直接输出空字符串，不要输出「(无操作)」等说明。
 
@@ -60,12 +60,40 @@ def normalize_style(style: str | None) -> str:
     return s if s in STYLE_GUIDANCE else "default"
 
 
-def build_asr_hotword_prompt(terms: list[str], max_terms: int = 24) -> str:
-    """Short bilingual-safe hotword hint for Qwen3-ASR-0.6B."""
-    selected = [t.strip() for t in terms if t.strip()][:max_terms]
+def build_asr_hotword_prompt(
+    terms: list[str],
+    *,
+    model_repo: str = "",
+    max_terms: int = 24,
+) -> str:
+    """Short bilingual-safe hotword hint for Qwen3-ASR.
+
+    Qwen3-ASR-1.7B regresses to translating Chinese speech into English when given
+    an English-heavy hotword prompt, so for 1.7B models we strip ASCII-only terms
+    from the ASR prompt and let Stage-2 LLM handle English glossary normalization.
+    """
+    cleaned = [t.strip() for t in terms if t.strip()]
+    if "1.7b" in model_repo.lower():
+        cleaned = [t for t in cleaned if not t.isascii()]
+    selected = cleaned[:max_terms]
     if not selected:
         return ""
     return "常用词：" + "，".join(selected)
+
+
+def format_glossary_entries(rows: list[dict[str, str]]) -> list[str]:
+    """Format personal dictionary rows (term + optional note) for Stage-2 LLM prompts."""
+    entries: list[str] = []
+    for row in rows:
+        term = str(row.get("term", "")).strip()
+        if not term:
+            continue
+        note = str(row.get("note", "")).strip()
+        if note:
+            entries.append(f"{term} ({note})")
+        else:
+            entries.append(term)
+    return entries
 
 
 def build_cleanup_messages(
@@ -73,6 +101,7 @@ def build_cleanup_messages(
     terms: list[str],
     *,
     style: str = "default",
+    context: str = "",
 ) -> tuple[list[dict[str, str]], list[dict[str, str]], str]:
     """Return (prefix_messages_cacheable, user_turn_messages, user_prefix_marker)."""
     norm_style = normalize_style(style)
@@ -87,8 +116,12 @@ def build_cleanup_messages(
         },
         *FEW_SHOT_MESSAGES,
     ]
+    user_content = f"<transcript>\n{raw_text}\n</transcript>"
+    ctx = " ".join(context.split())[:160].strip()
+    if ctx:
+        user_content += f"\n<context>\n{ctx}\n</context>"
     user_turn = [
-        {"role": "user", "content": f"<transcript>\n{raw_text}\n</transcript>"},
+        {"role": "user", "content": user_content},
     ]
     return prefix, user_turn, "<transcript>\n"
 
@@ -126,6 +159,12 @@ def deterministic_cleanup(text: str) -> str:
         return ""
     if out.lower() in {"(无操作)", "（无操作）", "无操作", "(空)", "（空）", "(empty)", "(none)", "n/a"}:
         return ""
+    out = re.sub(
+        r"<context>.*?</context>",
+        "",
+        out,
+        flags=re.IGNORECASE | re.DOTALL,
+    ).strip()
     out = re.sub(
         r"^<(?:transcript|selected|output)>\s*|\s*</(?:transcript|selected|output)>$",
         "",
