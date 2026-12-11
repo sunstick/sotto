@@ -49,6 +49,49 @@ enum ContextAndPaste {
         NSWorkspace.shared.frontmostApplication?.localizedName ?? ""
     }
 
+    static func frontmostWindowTitle() -> String {
+        guard accessibilityAuthorized(prompt: false),
+              let pid = NSWorkspace.shared.frontmostApplication?.processIdentifier
+        else {
+            return ""
+        }
+        let appElem = AXUIElementCreateApplication(pid)
+        var winRef: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(appElem, kAXFocusedWindowAttribute as CFString, &winRef) == .success,
+              let winObj = winRef
+        else {
+            return ""
+        }
+        let winElem = winObj as! AXUIElement
+        var titleRef: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(winElem, kAXTitleAttribute as CFString, &titleRef) == .success,
+              let title = titleRef as? String
+        else {
+            return ""
+        }
+        let cleaned = title
+            .components(separatedBy: .whitespacesAndNewlines)
+            .filter { !$0.isEmpty }
+            .joined(separator: " ")
+        return String(cleaned.prefix(96))
+    }
+
+    /// Lightweight one-line active app + window context for Stage-2 LLM disambiguation.
+    static func frontmostContextSummary() -> String {
+        let app = frontmostAppName().trimmingCharacters(in: .whitespacesAndNewlines)
+        let win = frontmostWindowTitle().trimmingCharacters(in: .whitespacesAndNewlines)
+        if !app.isEmpty && !win.isEmpty {
+            return "App: \(app) | Window: \(win)"
+        }
+        if !app.isEmpty {
+            return "App: \(app)"
+        }
+        if !win.isEmpty {
+            return "Window: \(win)"
+        }
+        return ""
+    }
+
     static func resolveStyle(choice: StyleOption, bundleID: String) -> String {
         if choice != .auto {
             return choice.rawValue

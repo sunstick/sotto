@@ -61,6 +61,7 @@ final class AppController: ObservableObject {
     private var activeMode: String = "clean"
     private var activeStyle: String = "default"
     private var activeSelectedText: String = ""
+    private var activeContext: String = ""
     private var isRecording = false
     private var isAcceptingPCM = false
     private var dictationSessionID: UInt64 = 0
@@ -286,6 +287,7 @@ final class AppController: ObservableObject {
 
         let bundleID = ContextAndPaste.frontmostBundleID()
         let resolvedStyle = ContextAndPaste.resolveStyle(choice: styleChoice, bundleID: bundleID)
+        let appContext = ContextAndPaste.frontmostContextSummary()
         var effectiveMode = isCommand ? "command" : mode.rawValue
         var selected = ""
         if isCommand {
@@ -299,6 +301,7 @@ final class AppController: ObservableObject {
         activeMode = effectiveMode
         activeStyle = resolvedStyle
         activeSelectedText = selected
+        activeContext = appContext
         livePreview = ""
         pipelinedClauses = 0
         audioLevel = 0
@@ -343,7 +346,8 @@ final class AppController: ObservableObject {
         let ws = client.openDictationStream(
             mode: effectiveMode,
             style: resolvedStyle,
-            pipeline: clausePipelineEnabled && effectiveMode == "clean"
+            pipeline: clausePipelineEnabled && effectiveMode == "clean",
+            context: appContext
         )
         activeWS = ws
 
@@ -441,6 +445,7 @@ final class AppController: ObservableObject {
             "mode": activeMode,
             "style": activeStyle,
             "selected_text": activeSelectedText,
+            "context": activeContext,
             "final_reuse": true,
         ]
         do {

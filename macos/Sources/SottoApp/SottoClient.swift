@@ -153,13 +153,22 @@ final class SottoClient {
 
     // MARK: - Streaming Session
 
-    func openDictationStream(mode: String, style: String, pipeline: Bool) -> URLSessionWebSocketTask {
+    func openDictationStream(
+        mode: String,
+        style: String,
+        pipeline: Bool,
+        context: String = ""
+    ) -> URLSessionWebSocketTask {
         var comps = URLComponents(url: wsBaseURL.appendingPathComponent("v1/dictate/stream"), resolvingAgainstBaseURL: false)!
-        comps.queryItems = [
+        var items = [
             URLQueryItem(name: "mode", value: mode),
             URLQueryItem(name: "style", value: style),
             URLQueryItem(name: "pipeline", value: pipeline ? "1" : "0"),
         ]
+        if !context.isEmpty {
+            items.append(URLQueryItem(name: "context", value: context))
+        }
+        comps.queryItems = items
         let task = session.webSocketTask(with: comps.url!)
         task.maximumMessageSize = 16 * 1024 * 1024
         task.resume()
