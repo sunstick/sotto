@@ -567,7 +567,21 @@ class SottoDaemon:
                                 raw_text = committed_text or ""
                                 asr_release_ms = round((time.perf_counter() - t_ws) * 1000.0, 1)
 
-                            if mode == "clean" and pipeline is not None:
+                            stripped_raw = raw_text.strip()
+                            if (
+                                not stripped_raw
+                                or stripped_raw.startswith(("常用词：", "常用词:"))
+                                or not any(ch.isalnum() for ch in stripped_raw)
+                            ):
+                                if pipeline is not None:
+                                    await pipeline.cancel()
+                                clean_text = ""
+                                llm_info = {
+                                    "llm_ms": 0.0,
+                                    "llm_ttft_ms": 0.0,
+                                    "prefix_cache_hit": False,
+                                }
+                            elif mode == "clean" and pipeline is not None:
                                 clean_text, llm_info = await pipeline.finalize(raw_text)
                                 clean_text = apply_snippets(clean_text, self.snippets())
                             else:

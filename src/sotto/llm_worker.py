@@ -228,7 +228,13 @@ class CachedMLXWorkerEngine:
         prefix_msgs, user_msgs, marker = build_cleanup_messages(
             raw_text, terms, style=style, context=context
         )
-        return self._run_with_prefix(prefix_msgs, user_msgs, marker, max_tokens)
+        res = self._run_with_prefix(prefix_msgs, user_msgs, marker, max_tokens)
+        # Never swallow a non-empty spoken utterance if the small LLM outputs empty/placeholder text
+        if not res["clean_text"]:
+            fallback = deterministic_cleanup(raw_text)
+            if fallback and any(ch.isalnum() for ch in fallback):
+                res["clean_text"] = fallback
+        return res
 
     def command_rewrite(
         self,
