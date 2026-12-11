@@ -19,7 +19,7 @@ CONFIG_PATH = SOTTO_HOME / "config.json"
 class SottoConfig:
     # Stage 1 ASR (sglang_omni_mlx native C++ binary)
     asr_binary: str = str(PROJECT_ROOT / ".runtime" / "bin" / "qwen3_asr_server")
-    asr_model_repo: str = "mlx-community/Qwen3-ASR-0.6B-4bit"
+    asr_model_repo: str = "mlx-community/Qwen3-ASR-1.7B-4bit"
     asr_cache_limit_mb: int = 256
     asr_decode_interval_ms: int = 250
     asr_first_decode_ms: int = 300
