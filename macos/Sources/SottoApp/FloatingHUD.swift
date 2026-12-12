@@ -61,10 +61,12 @@ struct FloatingHUDView: View {
             case .recording(let isCommand, let style):
                 recordingPill(isCommand: isCommand, style: style)
             case .finalizing(let isCommand):
+                let title = controller.warmupStatusText
+                    ?? (isCommand ? "Rewriting selection..." : "Cleaning...")
                 statusPill(
-                    icon: "sparkles",
+                    icon: controller.warmupStatusText != nil ? "arrow.down.circle" : "sparkles",
                     color: .cyan,
-                    title: isCommand ? "Rewriting selection..." : "Cleaning...",
+                    title: title,
                     subtitle: controller.livePreview
                 )
             case .done(let summary):

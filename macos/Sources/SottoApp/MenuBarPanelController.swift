@@ -13,8 +13,10 @@ final class MenuBarPanelController: NSObject {
 
     private var cancellables = Set<AnyCancellable>()
     private var globalClickMonitor: Any?
+    private var localClickMonitor: Any?
     private var localKeyMonitor: Any?
     private var resignObserver: NSObjectProtocol?
+    private var otherWindowKeyObserver: NSObjectProtocol?
     private var cachedContentSize: NSSize = NSSize(width: 330, height: 390)
 
     init(controller: AppController) {
@@ -59,6 +61,10 @@ final class MenuBarPanelController: NSObject {
 
         configureStatusItem()
         observeIconChanges()
+
+        controller.onRequestClosePopover = { [weak self] in
+            self?.close()
+        }
 
         // Pre-warm initial SwiftUI layout off-screen so the very first click opens in 0ms
         DispatchQueue.main.async { [weak self] in
@@ -112,11 +118,6 @@ final class MenuBarPanelController: NSObject {
 
     private func observeIconChanges() {
         controller.$hudPhase
-            .receive(on: RunLoop.main)
-            .sink { [weak self] _ in self?.updateStatusIcon() }
-            .store(in: &cancellables)
-
-        controller.$isDaemonOnline
             .receive(on: RunLoop.main)
             .sink { [weak self] _ in self?.updateStatusIcon() }
             .store(in: &cancellables)
@@ -229,6 +230,18 @@ final class MenuBarPanelController: NSObject {
             }
         }
 
+        localClickMonitor = NSEvent.addLocalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown]) { [weak self] event in
+            guard let self, self.panel.isVisible else { return event }
+            if let win = event.window,
+               win !== self.panel,
+               win !== self.statusItem.button?.window,
+               win.level == .normal
+            {
+                self.close()
+            }
+            return event
+        }
+
         localKeyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
             if event.keyCode == 53, self?.panel.isVisible == true { // Esc
                 self?.close()
@@ -246,12 +259,30 @@ final class MenuBarPanelController: NSObject {
                 self?.close()
             }
         }
+
+        otherWindowKeyObserver = NotificationCenter.default.addObserver(
+            forName: NSWindow.didBecomeKeyNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] note in
+            guard let win = note.object as? NSWindow else { return }
+            Task { @MainActor [weak self] in
+                guard let self, self.panel.isVisible else { return }
+                if win !== self.panel && win.level == .normal {
+                    self.close()
+                }
+            }
+        }
     }
 
     private func removeDismissMonitors() {
         if let monitor = globalClickMonitor {
             NSEvent.removeMonitor(monitor)
             globalClickMonitor = nil
+        }
+        if let monitor = localClickMonitor {
+            NSEvent.removeMonitor(monitor)
+            localClickMonitor = nil
         }
         if let monitor = localKeyMonitor {
             NSEvent.removeMonitor(monitor)
@@ -260,6 +291,10 @@ final class MenuBarPanelController: NSObject {
         if let observer = resignObserver {
             NotificationCenter.default.removeObserver(observer)
             resignObserver = nil
+        }
+        if let observer = otherWindowKeyObserver {
+            NotificationCenter.default.removeObserver(observer)
+            otherWindowKeyObserver = nil
         }
     }
 }

@@ -64,26 +64,6 @@ struct DictionaryManagerView: View {
             .pickerStyle(.segmented)
             .labelsHidden()
 
-            if !controller.isDaemonOnline {
-                HStack(spacing: 8) {
-                    Image(systemName: "exclamationmark.triangle.fill")
-                        .foregroundStyle(.orange)
-                    Text("Start sottod from the menu bar to edit your dictionary and snippets.")
-                        .font(.system(size: 12))
-                        .foregroundStyle(.secondary)
-                    Spacer()
-                    Button("Start") {
-                        Task {
-                            await controller.startAndWarmDaemon()
-                            await controller.refreshVocabulary()
-                        }
-                    }
-                    .controlSize(.small)
-                }
-                .padding(10)
-                .background(Color.orange.opacity(0.1), in: RoundedRectangle(cornerRadius: 8))
-            }
-
             if form.activeTab == .dictionary {
                 dictionaryView
             } else {
@@ -124,7 +104,7 @@ struct DictionaryManagerView: View {
 
                 Button("Add") { addTerms() }
                     .buttonStyle(.borderedProminent)
-                    .disabled(!controller.isDaemonOnline || form.termInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                    .disabled(form.termInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
             }
 
             List {
@@ -205,8 +185,7 @@ struct DictionaryManagerView: View {
                 Button("Add") { addSnippet() }
                     .buttonStyle(.borderedProminent)
                     .disabled(
-                        !controller.isDaemonOnline
-                            || form.snippetTrigger.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                        form.snippetTrigger.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
                             || form.snippetExpansion.isEmpty
                     )
             }

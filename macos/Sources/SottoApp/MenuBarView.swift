@@ -61,7 +61,7 @@ struct MenuBarView: View {
                     .foregroundStyle(.secondary)
             }
             Spacer()
-            if controller.isDaemonOnline, let st = controller.daemonStatus {
+            if let st = controller.daemonStatus {
                 let gb = st.combined_footprint_mb / 1024.0
                 HStack(spacing: 5) {
                     Circle().fill(.green).frame(width: 7, height: 7)
@@ -74,8 +74,8 @@ struct MenuBarView: View {
                 .background(.quaternary.opacity(0.6), in: Capsule())
             } else {
                 HStack(spacing: 5) {
-                    Circle().fill(.orange).frame(width: 7, height: 7)
-                    Text("Offline")
+                    Circle().fill(.green).frame(width: 7, height: 7)
+                    Text("Ready")
                         .font(.system(size: 11))
                         .foregroundStyle(.secondary)
                 }
@@ -326,29 +326,18 @@ struct MenuBarView: View {
             }
 
             HStack(spacing: 8) {
-                if !controller.isDaemonOnline {
-                    VStack(alignment: .leading, spacing: 4) {
-                        Button {
-                            Task { await controller.startAndWarmDaemon() }
-                        } label: {
-                            if controller.isStartingDaemon {
-                                HStack(spacing: 6) {
-                                    ProgressView().controlSize(.small)
-                                    Text("Starting & warming models…")
-                                }
-                            } else {
-                                Label("Start & Warm", systemImage: "play.fill")
-                            }
-                        }
-                        .buttonStyle(.borderedProminent)
-                        .controlSize(.small)
-                        .disabled(controller.isStartingDaemon)
-
-                        if controller.isStartingDaemon {
-                            Text("First launch downloads ~3 GB of local models once.")
-                                .font(.system(size: 10.5))
-                                .foregroundStyle(.secondary)
-                        }
+                let asrWarm = controller.daemonStatus?.asr.state == "warm"
+                let llmWarm = controller.daemonStatus?.llm.state == "warm"
+                let anyLocalWarm = (controller.daemonStatus?.asr.pid != nil) || (controller.daemonStatus?.llm.pid != nil)
+                let needsWarm = !asrWarm || (controller.mode == .clean && !llmWarm)
+                if controller.isStartingDaemon {
+                    HStack(spacing: 6) {
+                        ProgressView().controlSize(.small)
+                        Text(controller.warmupStatusText ?? "Warming models…")
+                            .font(.system(size: 11))
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                            .truncationMode(.middle)
                     }
                 } else {
                     Button {
@@ -362,21 +351,36 @@ struct MenuBarView: View {
                     .buttonStyle(.borderedProminent)
                     .tint(isRecordingNow ? .red : .accentColor)
                     .controlSize(.small)
+                    .disabled(isFinalizingNow)
 
                     Spacer()
 
-                    if controller.daemonStatus?.llm.state == "warm" {
+                    if needsWarm {
+                        Button("Warm") {
+                            Task { await controller.startAndWarmDaemon() }
+                        }
+                        .controlSize(.small)
+                        .disabled(controller.isDictating)
+                        .help("Pre-load models into memory for instant dictation")
+                    }
+
+                    if llmWarm && controller.daemonStatus?.llm.pid != nil {
                         Button("Unload LLM") {
                             Task { await controller.unloadLLM() }
                         }
                         .controlSize(.small)
+                        .disabled(controller.isDictating)
                         .help("Free Stage-2 LLM RAM while keeping ASR warm")
                     }
 
-                    Button("Stop") {
-                        Task { await controller.stopDaemon() }
+                    if anyLocalWarm {
+                        Button("Unload") {
+                            Task { await controller.stopDaemon() }
+                        }
+                        .controlSize(.small)
+                        .disabled(controller.isDictating)
+                        .help("Unload all local models from memory")
                     }
-                    .controlSize(.small)
                 }
             }
 
@@ -394,6 +398,11 @@ struct MenuBarView: View {
         return false
     }
 
+    private var isFinalizingNow: Bool {
+        if case .finalizing = controller.hudPhase { return true }
+        return false
+    }
+
     private func workerRow(title: String, worker: WorkerStatus) -> some View {
         let isWarm = worker.state == "warm"
         return HStack(spacing: 6) {
@@ -408,7 +417,11 @@ struct MenuBarView: View {
                 .lineLimit(1)
                 .truncationMode(.tail)
             Spacer()
-            if isWarm, let fp = worker.memory.footprint_mb {
+            if isWarm, worker.pid == nil {
+                Text("remote")
+                    .font(.system(size: 10.5, design: .monospaced))
+                    .foregroundStyle(.cyan)
+            } else if isWarm, let fp = worker.memory.footprint_mb {
                 Text(String(format: "%.0f MB", fp))
                     .font(.system(size: 11, design: .monospaced))
                     .foregroundStyle(.secondary)
@@ -425,8 +438,10 @@ struct MenuBarView: View {
         let base = repo.split(separator: "/").last.map(String.init) ?? repo
         // Trim noisy quantization / date suffixes like "-Instruct-2507-4bit" or "-4bit" for clean display
         let trimmed = base
+            .replacingOccurrences(of: "-Instruct-2507-Q4_K_M", with: "")
             .replacingOccurrences(of: "-Instruct-2507-4bit", with: "")
             .replacingOccurrences(of: "-Instruct-4bit", with: "")
+            .replacingOccurrences(of: "-Q4_K_M", with: "")
             .replacingOccurrences(of: "-4bit", with: "")
         return trimmed
     }

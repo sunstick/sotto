@@ -66,8 +66,9 @@ if [[ -x "$PROJECT_ROOT/.venv/bin/sotto" ]]; then
   "$PROJECT_ROOT/.venv/bin/sotto" down >/dev/null 2>&1 || true
 fi
 
-echo "==> [2/4] Building sglang-omni native C++ MLX ASR servers..."
+echo "==> [2/4] Building sglang-omni native C++ MLX ASR servers & fetching llama-server..."
 MACOSX_DEPLOYMENT_TARGET="$DEPLOYMENT_TARGET" bash "$PROJECT_ROOT/scripts/build_sglang_mlx_asr.sh"
+bash "$PROJECT_ROOT/scripts/fetch_llama_server.sh"
 
 echo "==> [3/4] Initializing ~/.sotto/config.json..."
 "$PROJECT_ROOT/.venv/bin/python" -c '

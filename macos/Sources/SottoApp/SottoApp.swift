@@ -25,6 +25,10 @@ final class SottoAppDelegate: NSObject, NSApplicationDelegate {
         self.menuBarController = MenuBarPanelController(controller: controller)
     }
 
+    func applicationWillTerminate(_ notification: Notification) {
+        controller?.shutdownForTermination()
+    }
+
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
         false
     }

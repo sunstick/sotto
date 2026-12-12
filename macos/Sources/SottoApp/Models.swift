@@ -106,21 +106,13 @@ struct DictionaryEntry: Decodable, Identifiable, Equatable {
     var id: String { term }
 }
 
-struct DictionaryResponse: Decodable {
-    let terms: [DictionaryEntry]
-}
-
 struct SnippetEntry: Decodable, Identifiable, Equatable {
     let trigger: String
     let expansion: String
     var id: String { trigger }
 }
 
-struct SnippetsResponse: Decodable {
-    let snippets: [SnippetEntry]
-}
-
-// MARK: - sottod API payloads
+// MARK: - Native Runtime Telemetry & History Models
 
 struct ProcessMem: Decodable {
     let rss_mb: Double?
@@ -162,10 +154,6 @@ struct HistoryItem: Decodable, Identifiable {
     let raw_text: String
     let clean_text: String
     let timings_ms: [String: AnyCodableValue]?
-}
-
-struct HistoryResponse: Decodable {
-    let items: [HistoryItem]
 }
 
 enum AnyCodableValue: Decodable {

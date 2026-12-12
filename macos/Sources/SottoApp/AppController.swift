@@ -1,9 +1,10 @@
 import AppKit
 import Combine
 import Foundation
+import os
 import SwiftUI
 
-/// Central @MainActor coordinator tying global hotkeys, audio capture, sottod WS streaming,
+/// Central @MainActor coordinator tying global hotkeys, audio capture, native ASR/LLM runtime,
 /// floating HUD, and pasteboard-safe text injection together.
 @MainActor
 final class AppController: ObservableObject {
@@ -36,8 +37,8 @@ final class AppController: ObservableObject {
     @Published var livePreview: String = ""
     @Published var audioLevel: Float = 0.0
     @Published var pipelinedClauses: Int = 0
-    @Published var isDaemonOnline: Bool = false
     @Published var isStartingDaemon: Bool = false
+    @Published var warmupStatusText: String?
     @Published var daemonStatus: DaemonStatusResponse?
     @Published var recentHistory: [HistoryItem] = []
     @Published var dictionaryTerms: [DictionaryEntry] = []
@@ -48,31 +49,43 @@ final class AppController: ObservableObject {
     @Published var lastError: String?
 
     let updater = UpdateManager()
+    var onRequestClosePopover: (() -> Void)?
 
-    private let client = SottoClient()
+    private let engine = NativeEngine()
     private let audio = AudioCapture()
     private let hotkeyManager = HotkeyManager()
     private lazy var hud = FloatingHUDWindowController(controller: self)
     private lazy var dictionaryWindow = DictionaryWindowController(controller: self)
 
-    private var activeWS: URLSessionWebSocketTask?
-    private var wsReady: Bool = false
-    private var bufferedPCM: [Data] = []
+    // Synchronous FIFO sink written directly from AudioCapture's serial pcmQueue (no MainActor hop,
+    // no actor reentrancy reordering).
+    private let pcmSinkLock = OSAllocatedUnfairLock<AsyncStream<Data>.Continuation?>(initialState: nil)
+
+    private var activeSession: NativeDictationSession?
+    private var sessionStartTask: Task<NativeDictationSession, Error>?
+    private var activeCommitTask: Task<DictationResult, Error>?
     private var activeMode: String = "clean"
     private var activeStyle: String = "default"
     private var activeSelectedText: String = ""
     private var activeContext: String = ""
     private var isRecording = false
-    private var isAcceptingPCM = false
+    private var isFinalizing = false
     private var dictationSessionID: UInt64 = 0
     private var hideToastTask: Task<Void, Never>?
     private var pollTimer: Timer?
+
+    // Scoped status slots so ASR and background LLM warmup never wipe each other's messages.
+    private var manualWarmupStatusText: String?
+    private var asrStatusText: String?
+    private var llmStatusText: String?
+
+    var isDictating: Bool { isRecording || isFinalizing }
 
     var menuBarIcon: String {
         switch hudPhase {
         case .recording: return "waveform.circle.fill"
         case .finalizing: return "ellipsis.circle.fill"
-        default: return isDaemonOnline ? "waveform" : "waveform.slash"
+        default: return "waveform"
         }
     }
 
@@ -84,7 +97,16 @@ final class AppController: ObservableObject {
         hotkeyActive = hotkeyManager.start()
         startPolling()
         updater.startPeriodicChecks()
-        Task { await refreshStatus() }
+        Task {
+            await refreshStatus()
+            await refreshVocabulary()
+        }
+    }
+
+    func shutdownForTermination() {
+        finishPCMSink(trailingChunk: nil)
+        audio.stop()
+        engine.shutdownSync()
     }
 
     private func loadSavedSettings() {
@@ -134,19 +156,42 @@ final class AppController: ObservableObject {
                 self?.audioLevel = lvl
             }
         }
+        // Yield directly from AudioCapture's serial pcmQueue into the FIFO AsyncStream so chunks
+        // arrive in exact chronological order with zero MainActor scheduling overhead.
         audio.onPCMChunk = { [weak self] pcm in
-            Task { @MainActor in
-                guard let self, self.isAcceptingPCM else { return }
-                if self.wsReady, let ws = self.activeWS {
-                    try? await ws.send(.data(pcm))
-                } else {
-                    // Buffer early audio captured during the ~5-20ms WS handshake so no first syllable is lost
-                    if self.bufferedPCM.count < 100 {
-                        self.bufferedPCM.append(pcm)
-                    }
-                }
+            guard let self, !pcm.isEmpty else { return }
+            self.pcmSinkLock.withLock { cont in
+                _ = cont?.yield(pcm)
             }
         }
+    }
+
+    private func finishPCMSink(trailingChunk: Data?) {
+        let cont = pcmSinkLock.withLock { state -> AsyncStream<Data>.Continuation? in
+            let current = state
+            state = nil
+            return current
+        }
+        if let trailingChunk, !trailingChunk.isEmpty {
+            _ = cont?.yield(trailingChunk)
+        }
+        cont?.finish()
+    }
+
+    private func updateWarmupStatusText() {
+        let next = manualWarmupStatusText ?? asrStatusText ?? llmStatusText
+        if warmupStatusText != next {
+            warmupStatusText = next
+            if hudPhase != .hidden {
+                hud.reposition()
+            }
+        }
+    }
+
+    private func clearDictationStatusText() {
+        asrStatusText = nil
+        llmStatusText = nil
+        updateWarmupStatusText()
     }
 
     private func startPolling() {
@@ -194,42 +239,36 @@ final class AppController: ObservableObject {
         }
     }
 
-    // MARK: - Daemon Control
+    // MARK: - Native Runtime Control
 
     func refreshStatus() async {
-        let healthy = await client.isHealthy()
-        isDaemonOnline = healthy
-        if healthy {
-            if let st = try? await client.fetchStatus() {
-                daemonStatus = st
-            }
-            if let hist = try? await client.fetchHistory(limit: 8) {
-                recentHistory = hist
-            }
-        } else {
-            daemonStatus = nil
-        }
+        async let st = engine.status()
+        async let hist = engine.recentHistoryAsync(limit: 8)
+        daemonStatus = await st
+        recentHistory = await hist
     }
 
     func startAndWarmDaemon() async {
-        guard !isStartingDaemon else { return }
+        guard !isStartingDaemon, !isDictating else { return }
         isStartingDaemon = true
+        manualWarmupStatusText = "Starting native runtime…"
+        updateWarmupStatusText()
         lastError = nil
-        defer { isStartingDaemon = false }
+        defer {
+            isStartingDaemon = false
+            manualWarmupStatusText = nil
+            updateWarmupStatusText()
+        }
 
         do {
-            if !(await client.isHealthy()) {
-                try SottoClient.launchDaemonProcess()
-                for _ in 0..<40 {
-                    if await client.isHealthy() { break }
-                    try await Task.sleep(nanoseconds: 200_000_000)
+            let warmLLM = (mode == .clean)
+            try await engine.warmup(asr: true, llm: warmLLM) { [weak self] msg in
+                Task { @MainActor in
+                    guard let self else { return }
+                    self.manualWarmupStatusText = msg.isEmpty ? nil : msg
+                    self.updateWarmupStatusText()
                 }
             }
-            guard await client.isHealthy() else {
-                lastError = "sottod did not respond on 127.0.0.1:18765"
-                return
-            }
-            try await client.warmup(asr: true, llm: true)
             await refreshStatus()
         } catch {
             lastError = error.localizedDescription
@@ -237,13 +276,14 @@ final class AppController: ObservableObject {
     }
 
     func unloadLLM() async {
-        try? await client.unload(target: "llm")
+        guard !isDictating else { return }
+        await engine.unload(target: "llm")
         await refreshStatus()
     }
 
     func stopDaemon() async {
-        try? await client.shutdown()
-        try? await Task.sleep(nanoseconds: 300_000_000)
+        guard !isDictating else { return }
+        await engine.unload(target: "all")
         await refreshStatus()
     }
 
@@ -255,7 +295,7 @@ final class AppController: ObservableObject {
 
     func installAvailableUpdate(_ release: AppReleaseInfo) async {
         await updater.upgrade(to: release) { [weak self] in
-            await self?.stopDaemon()
+            await self?.engine.shutdown()
         }
     }
 
@@ -264,13 +304,13 @@ final class AppController: ObservableObject {
     func toggleManualDictation() async {
         if isRecording {
             await commitDictation()
-        } else {
+        } else if !isFinalizing {
             await beginDictation(isCommand: false)
         }
     }
 
     func beginDictation(isCommand: Bool) async {
-        guard !isRecording else { return }
+        guard !isRecording, !isFinalizing else { return }
         hideToastTask?.cancel()
         lastError = nil
 
@@ -305,249 +345,259 @@ final class AppController: ObservableObject {
         livePreview = ""
         pipelinedClauses = 0
         audioLevel = 0
-        wsReady = false
-        bufferedPCM.removeAll(keepingCapacity: true)
+        activeSession = nil
+        sessionStartTask = nil
+        clearDictationStatusText()
 
-        // Show HUD and start mic capture asynchronously off the main thread while WS connects
         dictationSessionID &+= 1
         let sessionID = dictationSessionID
+
+        // Install a fresh FIFO AsyncStream sink before opening the mic so the very first PCM
+        // chunk is captured in strict chronological order even while ASR cold-starts.
+        let (pcmStream, pcmContinuation) = AsyncStream<Data>.makeStream(bufferingPolicy: .bufferingOldest(6000))
+        let previousCont = pcmSinkLock.withLock { state -> AsyncStream<Data>.Continuation? in
+            let old = state
+            state = pcmContinuation
+            return old
+        }
+        previousCont?.finish()
+
         isRecording = true
-        isAcceptingPCM = true
         hudPhase = .recording(isCommand: effectiveMode == "command", style: resolvedStyle)
         hud.show()
 
         do {
             try await audio.startAsync()
         } catch is CancellationError {
-            if self.dictationSessionID == sessionID {
+            finishPCMSink(trailingChunk: nil)
+            if self.dictationSessionID == sessionID && self.isRecording {
                 isRecording = false
-                isAcceptingPCM = false
                 hotkeyManager.resetSessionState()
                 hudPhase = .hidden
                 hud.hide()
             }
             return
         } catch {
-            if self.dictationSessionID == sessionID {
+            finishPCMSink(trailingChunk: nil)
+            if self.dictationSessionID == sessionID && self.isRecording {
                 isRecording = false
-                isAcceptingPCM = false
                 hotkeyManager.resetSessionState()
                 showErrorToast(error.localizedDescription)
             }
             return
         }
 
-        // If user already released or cancelled while audio was starting, bail cleanly.
+        // If user already released or cancelled while mic was opening, bail cleanly.
         guard self.dictationSessionID == sessionID, self.isRecording else {
             audio.stop()
+            finishPCMSink(trailingChunk: nil)
             return
         }
 
-        let ws = client.openDictationStream(
-            mode: effectiveMode,
-            style: resolvedStyle,
-            pipeline: clausePipelineEnabled && effectiveMode == "clean",
-            context: appContext
-        )
-        activeWS = ws
+        let engineRef = engine
+        let usePipeline = clausePipelineEnabled && effectiveMode == "clean"
+        let onPreview: @Sendable (String, Int) -> Void = { [weak self] text, lockedCount in
+            Task { @MainActor in
+                guard let self, self.dictationSessionID == sessionID else { return }
+                self.livePreview = text
+                self.pipelinedClauses = lockedCount
+                self.hud.reposition()
+            }
+        }
+        let onStatus: @Sendable (RuntimeStatusSource, String) -> Void = { [weak self] source, msg in
+            Task { @MainActor in
+                guard let self, self.dictationSessionID == sessionID else { return }
+                let cleaned: String? = msg.isEmpty ? nil : msg
+                switch source {
+                case .asr: self.asrStatusText = cleaned
+                case .llm: self.llmStatusText = cleaned
+                }
+                self.updateWarmupStatusText()
+            }
+        }
+        let startTask = Task<NativeDictationSession, Error> {
+            try await engineRef.startDictationSession(
+                mode: effectiveMode,
+                style: resolvedStyle,
+                useClausePipeline: usePipeline,
+                selectedText: selected,
+                context: appContext,
+                pcmStream: pcmStream,
+                onPreview: onPreview,
+                onStatus: onStatus
+            )
+        }
+        sessionStartTask = startTask
 
         do {
-            // Wait for `{"type":"ready"}` from sottod while audio is already capturing into bufferedPCM
-            let firstMsg = try await ws.receive()
-            guard self.activeWS === ws else { return }
-            guard case .string(let text) = firstMsg,
-                  let data = text.data(using: .utf8),
-                  let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-                  (obj["type"] as? String) == "ready"
-            else {
-                audio.stop()
-                ws.cancel(with: .goingAway, reason: nil)
-                activeWS = nil
-                isRecording = false
-                isAcceptingPCM = false
-                hotkeyManager.resetSessionState()
-                showErrorToast("ASR stream failed to initialize")
+            let sess = try await startTask.value
+            // If user cancelled while ASR was warming/connecting, tear down immediately.
+            guard self.dictationSessionID == sessionID else {
+                await sess.cancel()
                 return
             }
-
-            if !selected.isEmpty {
-                let startPayload: [String: Any] = [
-                    "type": "start",
-                    "mode": effectiveMode,
-                    "style": resolvedStyle,
-                    "selected_text": selected,
-                ]
-                let jsonData = try JSONSerialization.data(withJSONObject: startPayload)
-                if let str = String(data: jsonData, encoding: .utf8) {
-                    try await ws.send(.string(str))
-                }
+            // Only attach if still recording; if commitDictation() already started, it owns `sess`.
+            if self.isRecording {
+                self.activeSession = sess
+                self.sessionStartTask = nil
             }
-
-            // Flush any early PCM chunks captured during handshake
-            let early = bufferedPCM
-            bufferedPCM.removeAll(keepingCapacity: true)
-            for chunk in early {
-                try await ws.send(.data(chunk))
+        } catch is CancellationError {
+            if self.dictationSessionID == sessionID && self.isRecording {
+                self.sessionStartTask = nil
+                self.finishPCMSink(trailingChunk: nil)
+                self.audio.stop()
+                self.isRecording = false
+                self.clearDictationStatusText()
+                self.hotkeyManager.resetSessionState()
+                self.hudPhase = .hidden
+                self.hud.hide()
             }
-            wsReady = true
-            startReceiveLoop(ws: ws)
         } catch {
-            audio.stop()
-            ws.cancel(with: .goingAway, reason: nil)
-            activeWS = nil
-            wsReady = false
-            isRecording = false
-            isAcceptingPCM = false
-            hotkeyManager.resetSessionState()
-            showErrorToast("sottod offline — click Start in menu bar")
+            if self.dictationSessionID == sessionID && self.isRecording {
+                self.sessionStartTask = nil
+                self.finishPCMSink(trailingChunk: nil)
+                self.audio.stop()
+                self.isRecording = false
+                self.clearDictationStatusText()
+                self.hotkeyManager.resetSessionState()
+                self.showErrorToast(error.localizedDescription)
+            }
         }
     }
 
     func commitDictation() async {
         guard isRecording else { return }
+        let sessionID = dictationSessionID
         isRecording = false
+        isFinalizing = true
         hotkeyManager.resetSessionState()
         hudPhase = .finalizing(isCommand: activeMode == "command")
         hud.reposition()
 
+        // Stop mic and drain final tail; AudioCapture guarantees all earlier onPCMChunk callbacks
+        // have already returned before `stopAndDrainTailAsync()` completes.
         let finalTail = await audio.stopAndDrainTailAsync()
-        // Allow any in-flight @MainActor onPCMChunk tasks queued just before stop to land first
-        await Task.yield()
-        isAcceptingPCM = false
+        finishPCMSink(trailingChunk: finalTail)
 
-        // Wait briefly if WS handshake is still finishing on an ultra-short utterance
-        var waited = 0
-        while !wsReady && activeWS != nil && waited < 20 {
-            try? await Task.sleep(nanoseconds: 50_000_000)
-            waited += 1
+        guard dictationSessionID == sessionID else {
+            isFinalizing = false
+            return
         }
-        guard let ws = activeWS, wsReady else {
-            activeWS?.cancel(with: .goingAway, reason: nil)
-            activeWS = nil
-            bufferedPCM.removeAll(keepingCapacity: true)
+
+        // Obtain the session, awaiting cold startup / model download if still in progress
+        // (never silently dropping audio after a hard 15s cutoff; user can press Esc anytime).
+        let sess: NativeDictationSession
+        if let ready = activeSession {
+            activeSession = nil
+            sess = ready
+        } else if let pendingTask = sessionStartTask {
+            do {
+                let started = try await pendingTask.value
+                sessionStartTask = nil
+                guard dictationSessionID == sessionID else {
+                    await started.cancel()
+                    isFinalizing = false
+                    return
+                }
+                activeSession = nil
+                sess = started
+            } catch is CancellationError {
+                sessionStartTask = nil
+                if dictationSessionID == sessionID {
+                    clearDictationStatusText()
+                    isFinalizing = false
+                    hudPhase = .hidden
+                    hud.hide()
+                }
+                return
+            } catch {
+                sessionStartTask = nil
+                if dictationSessionID == sessionID {
+                    clearDictationStatusText()
+                    isFinalizing = false
+                    showErrorToast("Dictation failed: \(error.localizedDescription)")
+                    await refreshStatus()
+                }
+                return
+            }
+        } else {
+            // Hotkey released before AudioCapture finished starting (<50ms tap).
+            clearDictationStatusText()
+            isFinalizing = false
             hudPhase = .hidden
             hud.hide()
             return
         }
 
-        // Flush any final tail PCM captured right before stop
-        var tail = bufferedPCM
-        bufferedPCM.removeAll(keepingCapacity: true)
-        if !finalTail.isEmpty {
-            tail.append(finalTail)
+        activeSession = sess
+        let commitTask = Task<DictationResult, Error> {
+            try await sess.commit()
         }
-        for chunk in tail {
-            try? await ws.send(.data(chunk))
-        }
+        activeCommitTask = commitTask
 
-        let payload: [String: Any] = [
-            "type": "commit",
-            "mode": activeMode,
-            "style": activeStyle,
-            "selected_text": activeSelectedText,
-            "context": activeContext,
-            "final_reuse": true,
-        ]
         do {
-            let data = try JSONSerialization.data(withJSONObject: payload)
-            if let str = String(data: data, encoding: .utf8) {
-                try await ws.send(.string(str))
+            let result = try await commitTask.value
+            activeCommitTask = nil
+            activeSession = nil
+            isFinalizing = false
+            guard dictationSessionID == sessionID else { return }
+            clearDictationStatusText()
+
+            let cleanText = result.cleanText.trimmingCharacters(in: .whitespacesAndNewlines)
+            if cleanText.isEmpty {
+                hudPhase = .hidden
+                hud.hide()
+            } else {
+                let pasted = ContextAndPaste.pasteText(cleanText)
+                let secStr = String(format: "%.2fs", result.releaseE2EMS / 1000.0)
+                let badge = pasted ? "Pasted · \(secStr)" : "Copied · \(secStr) (⌘V)"
+                if soundCueEnabled {
+                    playReadyCue()
+                }
+                showDoneToast(badge)
+            }
+            await refreshStatus()
+        } catch is CancellationError {
+            activeCommitTask = nil
+            activeSession = nil
+            isFinalizing = false
+            if dictationSessionID == sessionID {
+                clearDictationStatusText()
+                hudPhase = .hidden
+                hud.hide()
             }
         } catch {
-            ws.cancel(with: .goingAway, reason: nil)
-            activeWS = nil
-            wsReady = false
-            showErrorToast("Commit failed: \(error.localizedDescription)")
+            activeCommitTask = nil
+            activeSession = nil
+            isFinalizing = false
+            guard dictationSessionID == sessionID else { return }
+            clearDictationStatusText()
+            showErrorToast("Dictation failed: \(error.localizedDescription)")
+            await refreshStatus()
         }
     }
 
     func cancelDictation() async {
-        guard isRecording || activeWS != nil else { return }
+        guard isRecording || isFinalizing || activeSession != nil || sessionStartTask != nil || activeCommitTask != nil else {
+            return
+        }
         dictationSessionID &+= 1
         isRecording = false
-        isAcceptingPCM = false
+        isFinalizing = false
         hotkeyManager.resetSessionState()
         audio.stop()
-        bufferedPCM.removeAll(keepingCapacity: true)
-        if let ws = activeWS {
-            if wsReady {
-                try? await ws.send(.string(#"{"type":"cancel"}"#))
-            }
-            ws.cancel(with: .normalClosure, reason: nil)
+        finishPCMSink(trailingChunk: nil)
+        sessionStartTask?.cancel()
+        sessionStartTask = nil
+        activeCommitTask?.cancel()
+        activeCommitTask = nil
+        clearDictationStatusText()
+        if let sess = activeSession {
+            activeSession = nil
+            await sess.cancel()
         }
-        activeWS = nil
-        wsReady = false
         hudPhase = .hidden
         hud.hide()
-    }
-
-    private func startReceiveLoop(ws: URLSessionWebSocketTask) {
-        Task { @MainActor [weak self] in
-            while let self, self.activeWS === ws {
-                do {
-                    let msg = try await ws.receive()
-                    guard case .string(let txt) = msg,
-                          let data = txt.data(using: .utf8),
-                          let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-                          let type = obj["type"] as? String
-                    else { continue }
-
-                    switch type {
-                    case "preview":
-                        self.livePreview = obj["text"] as? String ?? ""
-                        self.pipelinedClauses = obj["pipelined_clauses"] as? Int ?? self.pipelinedClauses
-                        self.hud.reposition()
-
-                    case "result":
-                        let cleanText = (obj["clean_text"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-                        let timings = obj["timings_ms"] as? [String: Any]
-                        let e2eMs = (timings?["release_e2e_ms"] as? Double) ?? 0
-                        ws.cancel(with: .normalClosure, reason: nil)
-                        self.activeWS = nil
-
-                        if cleanText.isEmpty {
-                            self.hudPhase = .hidden
-                            self.hud.hide()
-                        } else {
-                            let pasted = ContextAndPaste.pasteText(cleanText)
-                            let secStr = String(format: "%.2fs", e2eMs / 1000.0)
-                            let badge = pasted ? "Pasted · \(secStr)" : "Copied · \(secStr) (⌘V)"
-                            if self.soundCueEnabled {
-                                self.playReadyCue()
-                            }
-                            self.showDoneToast(badge)
-                        }
-                        await self.refreshStatus()
-                        return
-
-                    case "error":
-                        let msg = obj["message"] as? String ?? "Stream error"
-                        ws.cancel(with: .goingAway, reason: nil)
-                        self.activeWS = nil
-                        self.isRecording = false
-                        self.isAcceptingPCM = false
-                        self.audio.stop()
-                        self.showErrorToast(msg)
-                        return
-
-                    default:
-                        break
-                    }
-                } catch {
-                    if self.activeWS === ws {
-                        self.activeWS = nil
-                        if self.isRecording {
-                            self.isRecording = false
-                            self.isAcceptingPCM = false
-                            self.audio.stop()
-                        }
-                        self.hudPhase = .hidden
-                        self.hud.hide()
-                    }
-                    return
-                }
-            }
-        }
     }
 
     private func showDoneToast(_ summary: String) {
@@ -591,44 +641,34 @@ final class AppController: ObservableObject {
     // MARK: - Dictionary & Snippets
 
     func openDictionaryWindow() {
+        onRequestClosePopover?()
         dictionaryWindow.show()
     }
 
     func refreshVocabulary() async {
-        guard await client.isHealthy() else { return }
-        if let terms = try? await client.fetchDictionary() {
-            dictionaryTerms = terms
-        }
-        if let snips = try? await client.fetchSnippets() {
-            snippetsList = snips
-        }
+        async let terms = engine.listDictionaryAsync()
+        async let snippets = engine.listSnippetsAsync()
+        dictionaryTerms = await terms
+        snippetsList = await snippets
     }
 
     func addDictionaryTerms(_ terms: [String], note: String = "") async {
-        if let updated = try? await client.addDictionaryTerms(terms, note: note) {
-            dictionaryTerms = updated
-            await refreshStatus()
-        }
+        dictionaryTerms = await engine.addDictionaryTerms(terms, note: note)
+        await refreshStatus()
     }
 
     func deleteDictionaryTerm(_ term: String) async {
-        if let updated = try? await client.removeDictionaryTerm(term) {
-            dictionaryTerms = updated
-            await refreshStatus()
-        }
+        dictionaryTerms = await engine.removeDictionaryTerm(term)
+        await refreshStatus()
     }
 
     func addSnippet(trigger: String, expansion: String) async {
-        if let updated = try? await client.addSnippet(trigger: trigger, expansion: expansion) {
-            snippetsList = updated
-            await refreshStatus()
-        }
+        snippetsList = await engine.addSnippet(trigger: trigger, expansion: expansion)
+        await refreshStatus()
     }
 
     func deleteSnippet(trigger: String) async {
-        if let updated = try? await client.removeSnippet(trigger: trigger) {
-            snippetsList = updated
-            await refreshStatus()
-        }
+        snippetsList = await engine.removeSnippet(trigger: trigger)
+        await refreshStatus()
     }
 }
